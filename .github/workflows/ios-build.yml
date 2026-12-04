@@ -1,0 +1,155 @@
+name: iOS build (unsigned IPA)
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Also publish the IPA as a GitHub Release"
+        type: boolean
+        default: false
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write   # needed only for the optional Release step
+
+jobs:
+  ios:
+    name: ANAJAK VPN - iOS IPA (for 3uTools / AltStore / Sideloadly)
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select latest Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Set up Flutter (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Generate Flutter iOS project
+        run: |
+          set -e
+          if [ ! -f ios/Runner.xcodeproj/project.pbxproj ]; then
+            flutter create --platforms=ios --org com.ajkvpn --project-name ajkvpn .
+          fi
+          test -f ios/Runner.xcodeproj/project.pbxproj
+
+      - name: Install native iOS implementation (Swift core + Packet Tunnel)
+        run: |
+          set -e
+          test -d ios_overlay/Core
+          test -d ios_overlay/PacketTunnel
+          test -f ios_overlay/tools/setup_ios.rb
+          test -f ios_overlay/tools/patch_info_plist.sh
+          cp -R ios_overlay/. ios/
+
+      - name: Install Xcode project tools
+        run: |
+          set -e
+          gem install xcodeproj --no-document
+          ruby -e 'require "xcodeproj"; puts "Xcodeproj ready"'
+
+      - name: Flutter dependencies
+        run: |
+          set -e
+          flutter pub get
+          flutter precache --ios
+
+      - name: Configure Packet Tunnel extension
+        working-directory: ios
+        run: |
+          set -e
+          if ruby -e '
+            require "xcodeproj"
+            p = Xcodeproj::Project.open("Runner.xcodeproj")
+            exit(p.targets.any? { |t| t.name == "PacketTunnel" } ? 0 : 1)
+          '; then
+            echo "PacketTunnel target already exists."
+          else
+            ruby tools/setup_ios.rb
+          fi
+          sh tools/patch_info_plist.sh
+
+      - name: Configure deployment targets and bundle IDs
+        working-directory: ios
+        run: |
+          set -e
+          ruby - <<'RUBY'
+          require 'xcodeproj'
+          project = Xcodeproj::Project.open('Runner.xcodeproj')
+          expected = {
+            'Runner'       => 'com.ajkvpn.ajkvpn',
+            'PacketTunnel' => 'com.ajkvpn.ajkvpn.PacketTunnel'
+          }
+          expected.each do |name, bundle_id|
+            target = project.targets.find { |t| t.name == name }
+            abort "ERROR: #{name} target not found" unless target
+            target.build_configurations.each do |c|
+              c.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '16.0'
+              c.build_settings['PRODUCT_BUNDLE_IDENTIFIER']  = bundle_id
+              c.build_settings['CODE_SIGNING_ALLOWED']       = 'NO'
+              c.build_settings['CODE_SIGNING_REQUIRED']      = 'NO'
+              c.build_settings['CODE_SIGN_IDENTITY']         = ''
+            end
+            puts "#{name}: #{bundle_id}"
+          end
+          project.save
+          RUBY
+          rm -f Podfile Podfile.lock
+
+      - name: Build unsigned iOS app
+        run: |
+          set -e
+          flutter pub get
+          flutter build ios --release --no-codesign
+          test -d build/ios/iphoneos/Runner.app
+
+      - name: Verify Packet Tunnel extension
+        run: |
+          set -e
+          APP="build/ios/iphoneos/Runner.app"
+          EXT="$APP/PlugIns/PacketTunnel.appex"
+          test -d "$EXT"
+          echo "Main app:      $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")"
+          echo "VPN extension: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$EXT/Info.plist")"
+
+      - name: Package IPA
+        run: |
+          set -e
+          APP="build/ios/iphoneos/Runner.app"
+          IPA_DIR="build/ios/ipa"
+          rm -rf "$IPA_DIR"
+          mkdir -p "$IPA_DIR/Payload"
+          cp -R "$APP" "$IPA_DIR/Payload/"
+          cd "$IPA_DIR"
+          zip -qry ANAJAK-VPN-unsigned.ipa Payload
+          test -s ANAJAK-VPN-unsigned.ipa
+          ls -lh ANAJAK-VPN-unsigned.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ANAJAK-VPN-unsigned-ipa
+          path: build/ios/ipa/ANAJAK-VPN-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ios-${{ github.run_number }}
+          name: ANAJAK VPN iOS build ${{ github.run_number }}
+          files: build/ios/ipa/ANAJAK-VPN-unsigned.ipa
