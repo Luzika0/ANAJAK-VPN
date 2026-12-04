@@ -23,7 +23,12 @@ final class VpnBridge: NSObject, FlutterStreamHandler {
         sink = events
         observer = NotificationCenter.default.addObserver(forName: .NEVPNStatusDidChange, object: nil, queue: .main) { [weak self] _ in self?.push() }
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.push() }
-        load { [weak self] _ in self?.push() }
+        load { [weak self] _, error in
+            if let error = error {
+                self?.lastError = self?.describe(error, operation: "Loading VPN status")
+            }
+            self?.push()
+        }
         return nil
     }
 
@@ -105,31 +110,77 @@ private func push() {
 }
 
     // ------------------------------------------------------------------ manager
-    private func load(_ done: @escaping (NETunnelProviderManager?) -> Void) {
-        NETunnelProviderManager.loadAllFromPreferences { [weak self] list, _ in
+    private func describe(_ error: Error, operation: String) -> String {
+        let e = error as NSError
+        return "\(operation) failed [\(e.domain) / \(e.code)]: \(e.localizedDescription)"
+    }
+
+    private func load(_ done: @escaping (NETunnelProviderManager?, Error?) -> Void) {
+        NETunnelProviderManager.loadAllFromPreferences { [weak self] list, error in
+            if let error = error {
+                done(nil, error)
+                return
+            }
             let m = list?.first ?? NETunnelProviderManager()
             self?.manager = m
-            done(m)
+            done(m, nil)
         }
     }
 
     private func connect(_ json: String, name: String, result: @escaping FlutterResult) {
         lastError = nil
-        load { [weak self] m in
-            guard let self = self, let m = m else { result(FlutterError(code: "vpn", message: "VPN unavailable", details: nil)); return }
+        load { [weak self] m, loadError in
+            guard let self = self else { return }
+            if let error = loadError {
+                let message = self.describe(error, operation: "Loading VPN configuration")
+                self.lastError = message
+                result(FlutterError(code: "vpn_load_failed", message: message, details: nil))
+                return
+            }
+            guard let m = m else {
+                result(FlutterError(code: "vpn_unavailable", message: "iOS did not provide a VPN configuration manager", details: nil))
+                return
+            }
+
+            let appBundleID = Bundle.main.bundleIdentifier ?? "com.ajkvpn.ajkvpn"
+            let providerBundleID = appBundleID + ".PacketTunnel"
             let proto = NETunnelProviderProtocol()
-            proto.providerBundleIdentifier = (Bundle.main.bundleIdentifier ?? "com.ajkvpn.kh") + ".PacketTunnel"
+            proto.providerBundleIdentifier = providerBundleID
             proto.serverAddress = "AJK VPN"
             proto.providerConfiguration = ["config": json]
             m.protocolConfiguration = proto
             m.localizedDescription = name.isEmpty ? "AJK VPN" : name
             m.isEnabled = true
-            m.saveToPreferences { err in
-                if let e = err { result(FlutterError(code: "vpn", message: e.localizedDescription, details: nil)); return }
-                m.loadFromPreferences { err2 in
-                    if let e = err2 { result(FlutterError(code: "vpn", message: e.localizedDescription, details: nil)); return }
-                    do { try m.connection.startVPNTunnel(); result(true) }
-                    catch { result(FlutterError(code: "vpn", message: error.localizedDescription, details: nil)) }
+
+            m.saveToPreferences { [weak self] saveError in
+                guard let self = self else { return }
+                if let error = saveError {
+                    let message = self.describe(error, operation: "Saving VPN configuration for \(providerBundleID)")
+                    self.lastError = message
+                    NSLog("AJK VPN: %@", message)
+                    result(FlutterError(code: "vpn_save_failed", message: message, details: nil))
+                    return
+                }
+
+                m.loadFromPreferences { [weak self] reloadError in
+                    guard let self = self else { return }
+                    if let error = reloadError {
+                        let message = self.describe(error, operation: "Reloading VPN configuration")
+                        self.lastError = message
+                        NSLog("AJK VPN: %@", message)
+                        result(FlutterError(code: "vpn_reload_failed", message: message, details: nil))
+                        return
+                    }
+
+                    do {
+                        try m.connection.startVPNTunnel()
+                        result(true)
+                    } catch {
+                        let message = self.describe(error, operation: "Starting VPN tunnel")
+                        self.lastError = message
+                        NSLog("AJK VPN: %@", message)
+                        result(FlutterError(code: "vpn_start_failed", message: message, details: nil))
+                    }
                 }
             }
         }
