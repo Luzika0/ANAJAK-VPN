@@ -42,28 +42,65 @@ final class VpnBridge: NSObject, FlutterStreamHandler {
         }
     }
 
-    private func push() {
-        guard let m = manager, let sink = sink else { return }
-        let st = m.connection.status
-        var ev: [String: Any] = ["status": statusName(st)]
-        if st == .connected {
-            (m.connection as? NETunnelProviderSession)?.sendProviderMessage(Data("s".utf8)) { data in
-                if let d = data, let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
-                    ev["up"] = o["up"]; ev["down"] = o["down"]; ev["flows"] = o["flows"]
+    
+private func push() {
+    guard let m = manager, let sink = sink else { return }
+
+    let st = m.connection.status
+    var ev: [String: Any] = ["status": statusName(st)]
+
+    if st == .connected {
+        (m.connection as? NETunnelProviderSession)?
+            .sendProviderMessage(Data("s".utf8)) { data in
+
+                if let d = data,
+                   let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+                    ev["up"] = o["up"]
+                    ev["down"] = o["down"]
+                    ev["flows"] = o["flows"]
                 }
-                DispatchQueue.main.async { sink(ev) }
+
+                DispatchQueue.main.async {
+                    sink(ev)
+                }
             }
-        } else if st == .disconnected && lastError == nil, #available(iOS 16.0, *) {
-            m.connection.fetchLastDisconnectError { [weak self] err in
-                if let e = err { self?.lastError = e.localizedDescription }
-                var e2 = ev; if let le = self?.lastError { e2["error"] = le }
-                DispatchQueue.main.async { sink(e2) }
+
+    } else if st == .disconnected && lastError == nil,
+              #available(iOS 16.0, *) {
+
+        do {
+            try m.connection.fetchLastDisconnectError { [weak self] err in
+                if let e = err {
+                    self?.lastError = e.localizedDescription
+                }
+
+                var e2 = ev
+
+                if let le = self?.lastError {
+                    e2["error"] = le
+                }
+
+                DispatchQueue.main.async {
+                    sink(e2)
+                }
             }
-        } else {
-            if let le = lastError { ev["error"] = le }
-            sink(ev)
+        } catch {
+            lastError = error.localizedDescription
+            ev["error"] = error.localizedDescription
+
+            DispatchQueue.main.async {
+                sink(ev)
+            }
         }
+
+    } else {
+        if let le = lastError {
+            ev["error"] = le
+        }
+
+        sink(ev)
     }
+}
 
     // ------------------------------------------------------------------ manager
     private func load(_ done: @escaping (NETunnelProviderManager?) -> Void) {
