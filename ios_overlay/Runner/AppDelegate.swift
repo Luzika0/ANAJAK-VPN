@@ -3,10 +3,20 @@ import Flutter
 
 @main
 @objc class AppDelegate: FlutterAppDelegate {
-    override func application(_ application: UIApplication,
-                              didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+    override func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
+    ) -> Bool {
         GeneratedPluginRegistrant.register(with: self)
-        if let c = window?.rootViewController as? FlutterViewController { VpnBridge.shared.register(c.binaryMessenger) }
-        return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+
+        // Register AJK channels using Flutter's plugin registrar.
+        // Do not depend on window.rootViewController being available here.
+        let registrar = self.registrar(forPlugin: "VpnBridge")
+        VpnBridge.shared.register(registrar.messenger())
+
+        return super.application(
+            application,
+            didFinishLaunchingWithOptions: launchOptions
+        )
     }
 }
