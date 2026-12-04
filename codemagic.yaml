@@ -41,7 +41,6 @@ workflows:
           set -e
 
           gem install xcodeproj --no-document
-
           ruby -e 'require "xcodeproj"; puts "Xcodeproj ready"'
 
       # 4. Resolve Flutter dependencies
@@ -99,12 +98,17 @@ workflows:
 
           rm -f Podfile Podfile.lock
 
-      # 7. Build iOS application without signing
+      # 7. Build unsigned iOS application
       - name: Build unsigned iOS application
         script: |
           set -e
 
-          cd ..
+          echo "Project directory:"
+          pwd
+
+          test -f pubspec.yaml
+
+          flutter pub get
 
           flutter build ios \
             --release \
