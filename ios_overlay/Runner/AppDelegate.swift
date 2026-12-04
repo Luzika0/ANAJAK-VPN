@@ -11,8 +11,11 @@ import Flutter
 
         // Register AJK channels using Flutter's plugin registrar.
         // Do not depend on window.rootViewController being available here.
-        let registrar = self.registrar(forPlugin: "VpnBridge")
-        VpnBridge.shared.register(registrar.messenger())
+        if let registrar = self.registrar(forPlugin: "VpnBridge") {
+            VpnBridge.shared.register(registrar.messenger())
+        } else {
+            assertionFailure("Could not create FlutterPluginRegistrar for VpnBridge")
+        }
 
         return super.application(
             application,
