@@ -3,7 +3,6 @@ workflows:
   ajak_ios_build:
     name: ANAJAK VPN - iOS Build
     max_build_duration: 60
-
     instance_type: mac_mini_m2
 
     environment:
@@ -12,28 +11,46 @@ workflows:
       cocoapods: default
 
     scripts:
-      - name: Generate iOS project and apply Swift code
+      - name: Generate Flutter iOS project
         script: |
-          if [ ! -d "ios/Runner.xcodeproj" ]; then
-            flutter create --platforms=ios --org com.ajkvpn --project-name ajkvpn .
-          fi
+          flutter create --platforms=ios \
+            --org com.ajkvpn \
+            --project-name ajkvpn .
 
-          cp -R ios_overlay/* ios/
+          test -f ios/Podfile || {
+            echo "ERROR: Flutter did not generate ios/Podfile"
+            exit 1
+          }
 
+      - name: Copy ANAJAK native iOS implementation
+        script: |
+          test -f ios_overlay/tools/setup_ios.rb || {
+            echo "ERROR: setup_ios.rb not found in ios_overlay/tools"
+            exit 1
+          }
+
+          cp -R ios_overlay/. ios/
+
+      - name: Install Flutter dependencies
+        script: |
           flutter pub get
 
+      - name: Install CocoaPods
+        script: |
           cd ios
           pod install
-          cd ..
 
+      - name: Configure Packet Tunnel extension
+        script: |
+          cd ios
           ruby tools/setup_ios.rb
           sh tools/patch_info_plist.sh
 
-      - name: Build iOS application
+      - name: Build iOS IPA
         script: |
-          flutter build ios --release --no-codesign
+          flutter build ipa --release --no-codesign
 
     artifacts:
-      - build/ios/iphoneos/*.app
-      - build/ios/iphoneos/**/*.dSYM
+      - build/ios/ipa/*.ipa
+      - build/ios/archive/*.xcarchive
       - /tmp/xcodebuild_logs/**/*.log
