@@ -1,8 +1,8 @@
 
 workflows:
   ajak_ios_build:
-    name: ANAJAK VPN - iOS Build
-    max_build_duration: 60
+    name: ANAJAK VPN - Unsigned iOS IPA
+    max_build_duration: 90
     instance_type: mac_mini_m2
 
     environment:
@@ -11,46 +11,148 @@ workflows:
       cocoapods: default
 
     scripts:
+      # 1. Generate Flutter iOS project if missing
       - name: Generate Flutter iOS project
         script: |
-          flutter create --platforms=ios \
-            --org com.ajkvpn \
-            --project-name ajkvpn .
+          set -e
 
-          test -f ios/Podfile || {
-            echo "ERROR: Flutter did not generate ios/Podfile"
-            exit 1
-          }
+          if [ ! -f ios/Runner.xcodeproj/project.pbxproj ]; then
+            flutter create --platforms=ios \
+              --org com.ajkvpn \
+              --project-name ajkvpn .
+          else
+            echo "Existing Flutter iOS project found."
+          fi
 
-      - name: Copy ANAJAK native iOS implementation
+          test -f ios/Runner.xcodeproj/project.pbxproj
+
+      # 2. Copy native Swift VPN implementation
+      - name: Install ANAJAK native iOS implementation
         script: |
-          test -f ios_overlay/tools/setup_ios.rb || {
-            echo "ERROR: setup_ios.rb not found in ios_overlay/tools"
-            exit 1
-          }
+          set -e
+
+          test -d ios_overlay/Core
+          test -d ios_overlay/PacketTunnel
+          test -f ios_overlay/tools/setup_ios.rb
+          test -f ios_overlay/tools/patch_info_plist.sh
 
           cp -R ios_overlay/. ios/
 
+      # 3. Create Flutter-compatible Podfile if missing
+      - name: Configure CocoaPods Podfile
+        script: |
+          set -e
+          cd ios
+
+          if [ ! -f Podfile ]; then
+            cat > Podfile <<'PODFILE'
+          platform :ios, '13.0'
+
+          ENV['COCOAPODS_DISABLE_STATS'] = 'true'
+
+          project 'Runner', {
+            'Debug' => :debug,
+            'Profile' => :release,
+            'Release' => :release,
+          }
+
+          def flutter_root
+            generated_xcode_build_settings_path = File.expand_path(
+              File.join('..', 'Flutter', 'Generated.xcconfig'), __FILE__
+            )
+
+            unless File.exist?(generated_xcode_build_settings_path)
+              raise "#{generated_xcode_build_settings_path} must exist. Run flutter pub get first."
+            end
+
+            File.foreach(generated_xcode_build_settings_path) do |line|
+              match = line.match(/FLUTTER_ROOT\=(.*)/)
+              return match[1].strip if match
+            end
+
+            raise "FLUTTER_ROOT not found in Generated.xcconfig"
+          end
+
+          require File.expand_path(
+            File.join('packages', 'flutter_tools', 'bin', 'podhelper'),
+            flutter_root
+          )
+
+          flutter_ios_podfile_setup
+
+          target 'Runner' do
+            flutter_install_all_ios_pods File.dirname(File.realpath(__FILE__))
+
+            target 'RunnerTests' do
+              inherit! :search_paths
+            end
+          end
+
+          post_install do |installer|
+            installer.pods_project.targets.each do |target|
+              flutter_additional_ios_build_settings(target)
+            end
+          end
+          PODFILE
+          fi
+
+          test -f Podfile
+
+      # 4. Download Flutter packages and generate build settings
       - name: Install Flutter dependencies
         script: |
+          set -e
           flutter pub get
 
-      - name: Install CocoaPods
-        script: |
-          cd ios
-          pod install
-
+      # 5. Create Packet Tunnel extension and configure URL scheme
       - name: Configure Packet Tunnel extension
         script: |
+          set -e
           cd ios
+
           ruby tools/setup_ios.rb
           sh tools/patch_info_plist.sh
 
-      - name: Build iOS IPA
+      # 6. Install CocoaPods dependencies
+      - name: Install CocoaPods
         script: |
-          flutter build ipa --release --no-codesign
+          set -e
+          cd ios
+          pod install
+
+      # 7. Compile iOS app without Apple signing
+      - name: Build unsigned iOS application
+        script: |
+          set -e
+
+          flutter build ios \
+            --release \
+            --no-codesign
+
+          test -d build/ios/iphoneos/Runner.app
+
+      # 8. Package unsigned application into IPA
+      - name: Package unsigned IPA
+        script: |
+          set -e
+
+          mkdir -p build/ios/ipa
+          rm -rf build/ios/ipa/Payload
+
+          mkdir -p build/ios/ipa/Payload
+
+          cp -R build/ios/iphoneos/Runner.app \
+            build/ios/ipa/Payload/
+
+          cd build/ios/ipa
+
+          zip -qry ANAJAK-VPN-unsigned.ipa Payload
+
+          test -f ANAJAK-VPN-unsigned.ipa
+
+          echo "Unsigned IPA successfully created."
 
     artifacts:
       - build/ios/ipa/*.ipa
-      - build/ios/archive/*.xcarchive
+      - build/ios/iphoneos/Runner.app
       - /tmp/xcodebuild_logs/**/*.log
