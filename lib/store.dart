@@ -94,9 +94,22 @@ class AppStore extends ChangeNotifier {
   // ------------------------------------------------------------------ init / save
   Future<void> init() async {
     _p = await SharedPreferences.getInstance();
-    final info = await Native.deviceInfo();
-    deviceName = info['name'] ?? 'iPhone'; devicePub = info['publicKey'] ?? '';
-    deviceOsVersion = info['osVersion'] ?? ''; deviceModel = info['model'] ?? '';
+    // Native metadata is optional at startup. A missing/unavailable channel
+    // must not prevent Flutter from rendering the app.
+    try {
+      final info = await Native.deviceInfo();
+      deviceName = info['name'] ?? 'iPhone';
+      devicePub = info['publicKey'] ?? '';
+      deviceOsVersion = info['osVersion'] ?? '';
+      deviceModel = info['model'] ?? 'iPhone';
+    } catch (error, stackTrace) {
+      debugPrint('AJK native deviceInfo initialization failed: $error');
+      debugPrintStack(stackTrace: stackTrace);
+      deviceName = 'iPhone';
+      devicePub = '';
+      deviceOsVersion = '';
+      deviceModel = 'iPhone';
+    }
     try { for (final o in jsonDecode(_p.getString('subscriptions') ?? '[]')) {
       subs.add(Subscription(o['id'], o['url'], o['name'] ?? 'Subscription', lastOk: o['ok'] ?? 0, insecure: o['insecure'] ?? false, pin: o['pin'] ?? '',
           groupId: (o['gid'] ?? '') == '' ? null : o['gid'], expire: o['exp'] ?? 0, encrypted: o['enc'] ?? false, expired: o['expired'] ?? false));
@@ -122,7 +135,12 @@ class AppStore extends ChangeNotifier {
     deviceUuid = _p.getString('device_uuid') ?? _newUuid();
     await _p.setString('device_uuid', deviceUuid);
     if (find(selectedId) == null) selectedId = servers.isEmpty ? null : servers.first.id;
-    _ev = Native.events().listen(_onEvent);
+    _ev = Native.events().listen(
+      _onEvent,
+      onError: (Object error, StackTrace stackTrace) {
+        debugPrint('AJK VPN event channel error: $error');
+      },
+    );
     _auto = Timer.periodic(const Duration(minutes: 1), (_) => autoUpdate());
     notifyListeners();
     autoUpdate();
