@@ -1,17 +1,16 @@
 
 workflows:
   ajak_ios_build:
-    name: ANAJAK VPN - Unsigned iOS IPA
+    name: ANAJAK VPN - iOS Unsigned IPA
     max_build_duration: 90
     instance_type: mac_mini_m2
 
     environment:
       flutter: stable
       xcode: latest
-      cocoapods: default
 
     scripts:
-      # 1. Generate Flutter iOS project if missing
+      # 1. Generate Flutter iOS project
       - name: Generate Flutter iOS project
         script: |
           set -e
@@ -20,13 +19,11 @@ workflows:
             flutter create --platforms=ios \
               --org com.ajkvpn \
               --project-name ajkvpn .
-          else
-            echo "Existing Flutter iOS project found."
           fi
 
           test -f ios/Runner.xcodeproj/project.pbxproj
 
-      # 2. Copy native Swift VPN implementation
+      # 2. Copy ANAJAK native Swift implementation
       - name: Install ANAJAK native iOS implementation
         script: |
           set -e
@@ -38,92 +35,76 @@ workflows:
 
           cp -R ios_overlay/. ios/
 
-      # 3. Create Flutter-compatible Podfile if missing
-      - name: Configure CocoaPods Podfile
+      # 3. Install Ruby Xcode project editor
+      - name: Install Xcode project tools
         script: |
           set -e
-          cd ios
 
-          if [ ! -f Podfile ]; then
-            cat > Podfile <<'PODFILE'
-          platform :ios, '13.0'
+          gem install xcodeproj --no-document
 
-          ENV['COCOAPODS_DISABLE_STATS'] = 'true'
+          ruby -e 'require "xcodeproj"; puts "Xcodeproj ready"'
 
-          project 'Runner', {
-            'Debug' => :debug,
-            'Profile' => :release,
-            'Release' => :release,
-          }
-
-          def flutter_root
-            generated_xcode_build_settings_path = File.expand_path(
-              File.join('..', 'Flutter', 'Generated.xcconfig'), __FILE__
-            )
-
-            unless File.exist?(generated_xcode_build_settings_path)
-              raise "#{generated_xcode_build_settings_path} must exist. Run flutter pub get first."
-            end
-
-            File.foreach(generated_xcode_build_settings_path) do |line|
-              match = line.match(/FLUTTER_ROOT\=(.*)/)
-              return match[1].strip if match
-            end
-
-            raise "FLUTTER_ROOT not found in Generated.xcconfig"
-          end
-
-          require File.expand_path(
-            File.join('packages', 'flutter_tools', 'bin', 'podhelper'),
-            flutter_root
-          )
-
-          flutter_ios_podfile_setup
-
-          target 'Runner' do
-            flutter_install_all_ios_pods File.dirname(File.realpath(__FILE__))
-
-            target 'RunnerTests' do
-              inherit! :search_paths
-            end
-          end
-
-          post_install do |installer|
-            installer.pods_project.targets.each do |target|
-              flutter_additional_ios_build_settings(target)
-            end
-          end
-          PODFILE
-          fi
-
-          test -f Podfile
-
-      # 4. Download Flutter packages and generate build settings
+      # 4. Resolve Flutter dependencies
       - name: Install Flutter dependencies
         script: |
           set -e
-          flutter pub get
 
-      # 5. Create Packet Tunnel extension and configure URL scheme
+          flutter pub get
+          flutter precache --ios
+
+      # 5. Configure Packet Tunnel extension
       - name: Configure Packet Tunnel extension
         script: |
           set -e
+
           cd ios
 
-          ruby tools/setup_ios.rb
+          if ruby -e '
+            require "xcodeproj"
+            p = Xcodeproj::Project.open("Runner.xcodeproj")
+            exit(p.targets.any? { |t| t.name == "PacketTunnel" } ? 0 : 1)
+          '; then
+            echo "PacketTunnel target already exists."
+          else
+            ruby tools/setup_ios.rb
+          fi
+
           sh tools/patch_info_plist.sh
 
-      # 6. Install CocoaPods dependencies
-      - name: Install CocoaPods
+      # 6. Configure iOS deployment targets
+      - name: Configure iOS deployment targets
         script: |
           set -e
-          cd ios
-          pod install
 
-      # 7. Compile iOS app without Apple signing
+          cd ios
+
+          ruby - <<'RUBY'
+          require 'xcodeproj'
+
+          project = Xcodeproj::Project.open('Runner.xcodeproj')
+
+          %w[Runner PacketTunnel].each do |target_name|
+            target = project.targets.find { |t| t.name == target_name }
+            abort "ERROR: #{target_name} target not found" unless target
+
+            target.build_configurations.each do |config|
+              config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '16.0'
+            end
+
+            puts "#{target_name}: iOS 16.0"
+          end
+
+          project.save
+          RUBY
+
+          rm -f Podfile Podfile.lock
+
+      # 7. Build iOS application without signing
       - name: Build unsigned iOS application
         script: |
           set -e
+
+          cd ..
 
           flutter build ios \
             --release \
@@ -131,13 +112,26 @@ workflows:
 
           test -d build/ios/iphoneos/Runner.app
 
-      # 8. Package unsigned application into IPA
-      - name: Package unsigned IPA
+      # 8. Verify Packet Tunnel extension
+      - name: Verify Packet Tunnel extension
         script: |
           set -e
 
-          mkdir -p build/ios/ipa
-          rm -rf build/ios/ipa/Payload
+          APP="build/ios/iphoneos/Runner.app"
+          EXT="$APP/PlugIns/PacketTunnel.appex"
+
+          if [ ! -d "$EXT" ]; then
+            echo "ERROR: PacketTunnel.appex is missing from Runner.app"
+            find "$APP" -maxdepth 4 -print
+            exit 1
+          fi
+
+          echo "Packet Tunnel extension successfully embedded."
+
+      # 9. Package unsigned IPA
+      - name: Package unsigned IPA
+        script: |
+          set -e
 
           mkdir -p build/ios/ipa/Payload
 
@@ -150,7 +144,7 @@ workflows:
 
           test -f ANAJAK-VPN-unsigned.ipa
 
-          echo "Unsigned IPA successfully created."
+          echo "ANAJAK VPN IPA created successfully."
 
     artifacts:
       - build/ios/ipa/*.ipa
