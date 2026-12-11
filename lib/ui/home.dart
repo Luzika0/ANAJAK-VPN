@@ -3,9 +3,11 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import '../err_text.dart';
 import '../profile.dart';
 import '../store.dart';
 import '../theme.dart';
+import 'fx.dart';
 import 'sheets.dart';
 import 'widgets.dart';
 
@@ -30,6 +32,9 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
   String _listKey = '';
   VpnStatus? _last;
   Timer? _tick;
+  final scrollCtl = ScrollController(), chipsCtl = ScrollController();
+  final hub = ScrollFxHub();
+  List<_Row> _cur = [];
 
   @override
   void initState() {
@@ -41,7 +46,7 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
   }
 
   @override
-  void dispose() { WidgetsBinding.instance.removeObserver(this); st.removeListener(_onStore); _tick?.cancel(); pulse.dispose(); drawerAc.dispose(); pop.dispose(); shake.dispose(); wave.dispose(); super.dispose(); }
+  void dispose() { WidgetsBinding.instance.removeObserver(this); st.removeListener(_onStore); _tick?.cancel(); pulse.dispose(); drawerAc.dispose(); pop.dispose(); shake.dispose(); wave.dispose(); scrollCtl.dispose(); chipsCtl.dispose(); super.dispose(); }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState s) { if (s == AppLifecycleState.resumed) _checkClipboard(); }
@@ -51,9 +56,36 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
   Future<bool> didPushRouteInformation(RouteInformation info) async { _openedLink(info.uri.toString()); return true; }
   void _initialLink() { final r = WidgetsBinding.instance.platformDispatcher.defaultRouteName; if (r.toLowerCase().startsWith('ajk:')) _openedLink(r); }
   Future<void> _openedLink(String l) async {
+    final dl = Subs.deepLink(l);                              // ajk://sub?url=<https subscription URL> from a panel's Import button / QR
+    if (dl != null) { if (mounted) showSheet(context, (_) => SubscriptionSheet(st, _subDone, initialUrl: dl)); return; }
     final r = await st.importText(l);
     if (!mounted) return;
-    toast(r.added > 0 ? 'Server imported' : 'No valid ajk:// link found');
+    if (r.added > 0) { _scrollTop(); }
+    toast(r.added > 0 ? 'Server imported' : 'No valid ajk, vless or vmess link found');
+  }
+
+  void _scrollTop() { if (scrollCtl.hasClients) scrollCtl.jumpTo(0); }
+
+  /// A subscription was added / updated: show it on top (list and folder bar), test its new servers.
+  void _subDone(String m) {
+    toast(ErrText.clean(m) ?? m); _scrollTop();
+    WidgetsBinding.instance.addPostFrameCallback((_) { if (chipsCtl.hasClients) chipsCtl.animateTo(0, duration: const Duration(milliseconds: 300), curve: Curves.easeOut); });
+    for (final e in List.of(st.servers)) { if (e.subId != null && e.pingMs == ServerEntry.pingNone) st.ping(e); }
+  }
+
+  /// Subscription URL of a clipboard text: a panel deep link, or a plain https:// URL when the text holds no server link.
+  String? _subUrlOf(String? t) {
+    if (t == null) return null;
+    return Subs.deepLink(t) ?? (st.extractLinks(t).isEmpty ? Subs.urlIn(t) : null);
+  }
+
+  Future<void> _updateSub(Subscription sub) async {
+    if (st.updating.contains(sub.id)) return;
+    toast('Updating subscription…');
+    final r = await st.updateSub(sub);
+    if (!mounted) return;
+    toast(ErrText.clean(r.error) ?? r.summary());
+    if (r.error == null) { for (final e in List.of(st.servers)) { if (e.subId == sub.id && e.pingMs == ServerEntry.pingNone) st.ping(e); } }
   }
 
   void _onStore() {
@@ -64,7 +96,7 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
       if (prev != null) {
         if (st.status == VpnStatus.connected && prev == VpnStatus.connecting) toast('Connected');
         else if (st.status == VpnStatus.idle && (prev == VpnStatus.connected || prev == VpnStatus.connecting)) toast('Disconnected');
-        else if (st.status == VpnStatus.error) toast(st.error ?? 'Connection failed');
+        else if (st.status == VpnStatus.error) toast(ErrText.clean(st.error) ?? 'Connection failed');
       }
     }
     setState(() {});
@@ -93,8 +125,9 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
     try {
       final t = await _readClip();
       if (t.trim().isEmpty) { if (clip != null && mounted) setState(() => clip = null); return; }
-      final sub = Subs.urlIn(t);
-      final ok = sub != null || await st.hasNewLinks(t);
+      final sub = _subUrlOf(t);
+      final newSub = sub != null && !st.subs.any((x) => Subs.sameUrl(st, x.url, sub));
+      final ok = newSub || await st.hasNewLinks(t);
       if (mounted) setState(() => clip = ok ? t : null);
     } catch (_) {}
   }
@@ -111,14 +144,19 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
 
   Future<void> _importText(String t) async {
     t = AppStore.cleanText(t).trim();
-    final sub = Subs.urlIn(t);
-    if (sub != null) { setState(() => clip = null); showSheet(context, (_) => SubscriptionSheet(st, (m) => toast(m), initialUrl: sub)); return; }
+    final sub = _subUrlOf(t);
+    if (sub != null) { setState(() => clip = null); showSheet(context, (_) => SubscriptionSheet(st, _subDone, initialUrl: sub)); return; }
     final r = await st.importText(t);
+    if (!mounted) return;
     setState(() => clip = null);
-    if (r.added > 0) { toast(r.added == 1 ? 'Server imported' : '${r.added} servers imported'); }
+    if (r.added > 0) {
+      toast(r.added == 1 ? 'Server imported' : '${r.added} servers imported');
+      _scrollTop();                                                // new servers are on top: show them
+      for (final id in r.newIds) { final e = st.find(id); if (e != null) st.ping(e); }
+    }
     else if (r.duplicates > 0) { toast('Already in your list'); }
     else if (st.wrongDevice > 0) { toast('This link is locked to another device UUID (yours is in Settings)'); }
-    else { showSheet(context, (_) => PasteImportSheet((x) => _importText(x))); toast('No valid ajk:// link found - paste it here'); }
+    else { showSheet(context, (_) => PasteImportSheet((x) => _importText(x))); toast('No valid ajk, vless or vmess link found - paste it here'); }
   }
 
   // ------------------------------------------------------------------ actions
@@ -129,6 +167,7 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
   }
 
   void deleteServer(ServerEntry e) {
+    if (st.noDelete(e)) return;                                    // encrypted subscription: delete the whole subscription instead
     if (st.status == VpnStatus.connected && st.connectedId == e.id) { toast('Disconnect before deleting this server'); return; }
     final idx = st.servers.indexOf(e);
     st.remove(e.id);
@@ -147,12 +186,12 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
       if (!e.profile.lock) ('copy', Icons.link, 'Copy link', false),
       if (!e.profile.lock) ('dup', Icons.copy, 'Duplicate', false),
       if (!inSub) ('move', Icons.folder_outlined, 'Move to group', false),
-      ('del', Icons.delete_outline, 'Delete', true),
+      if (!st.noDelete(e)) ('del', Icons.delete_outline, 'Delete', true),
     ]);
     switch (r) {
       case 'test': st.ping(e);
       case 'copy': share(e);
-      case 'dup': final d = e.profile.copy()..name = st.uniqueName(e.profile.name); st.add(d); toast('Duplicated');
+      case 'dup': final d = e.profile.copy()..name = st.uniqueName(e.profile.name); st.add(d, at: st.servers.indexOf(e) + 1); toast('Duplicated');       // right under the original
       case 'move': moveMenu(e, at);
       case 'del': deleteServer(e);
     }
@@ -185,7 +224,7 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
       ('del', Icons.delete_outline, sub != null ? 'Delete subscription' : 'Delete group', true),
     ]);
     switch (r) {
-      case 'upd': toast('Updating subscription…'); final x = await Subs.update(st, sub!); toast(x.error ?? x.summary());
+      case 'upd': _updateSub(sub!);
       case 'add': showSheet(context, (_) => AddToGroupSheet(st, g, (n) => toast(n == 1 ? '1 server moved to ${g.name}' : '$n servers moved to ${g.name}')));
       case 'ren': showSheet(context, (_) => GroupNameSheet(st, 'Rename group', g.name, (n) => st.renameGroup(g.id, n), exceptId: g.id));
       case 'del':
@@ -204,7 +243,8 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
   @override
   Widget build(BuildContext c) {
     final p = c.pal;
-    final rows = st.visible();
+    final rows = _rows();
+    _cur = rows;
     final key = st.currentGroup ?? 'all';
     final waterfall = key != _listKey; _listKey = key;
     return Scaffold(
@@ -214,12 +254,99 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
         _header(c),
         if (clip != null) _banner(c),
         if (st.groups.isNotEmpty) _chips(c),
-        Expanded(child: rows.isEmpty ? _empty(c) : ListView.builder(
-          key: ValueKey(key), padding: const EdgeInsets.fromLTRB(16, 6, 16, 150), itemCount: rows.length,
-          itemBuilder: (_, i) => _Appear(index: i, play: waterfall || i < 12, child: _Wave(ctl: wave, center: _waveCenter, index: i, child: _card(c, rows[i]))))),
+        _subBar(c),
+        Expanded(child: rows.isEmpty ? _empty(c) : NotificationListener<ScrollNotification>(onNotification: hub.onNotification, child: ListView.builder(
+          key: ValueKey(key), controller: scrollCtl, cacheExtent: 40, padding: const EdgeInsets.fromLTRB(8, 6, 8, 150), itemCount: rows.length,
+          itemBuilder: (_, i) => ScrollFx(key: ValueKey(rows[i].id), hub: hub, child: _Appear(index: i, play: waterfall || i < 12,
+              child: _Wave(ctl: wave, center: _waveCenter, index: i, child: _row(c, rows[i]))))))),
       ])),
       bottomNavigationBar: _footer(c),
     );
+  }
+
+  /// The list. In the All view every subscription is ONE container (its name, then its servers under it, on one soft panel);
+  /// the container sits where the subscription's first server is. Other servers follow in order.
+  List<_Row> _rows() {
+    final vis = st.visible();
+    if (st.currentGroup != null || st.subs.isEmpty) return [for (final e in vis) _Row.server(e)];
+    final out = <_Row>[];
+    final done = <String>{};
+    for (final e in vis) {
+      final sub = e.subId == null ? null : st.subs.where((x) => x.id == e.subId).firstOrNull;
+      if (sub == null) { out.add(_Row.server(e)); continue; }
+      if (!done.add(sub.id)) continue;
+      final members = vis.where((m) => m.subId == sub.id).toList();
+      final open = !sub.collapsed && members.isNotEmpty;
+      out.add(_Row.header(sub, members.length, slice: open ? 1 : 0));
+      if (open) { for (var i = 0; i < members.length; i++) { out.add(_Row.server(members[i], inBox: true, slice: i == members.length - 1 ? 3 : 2)); } }
+    }
+    return out;
+  }
+
+  Widget _row(BuildContext c, _Row r) {
+    final p = c.pal;
+    final w = r.sub != null ? _subHeader(c, r) : _card(c, r.e!, inBox: r.inBox);
+    if (r.slice == 0) return Padding(padding: const EdgeInsets.symmetric(horizontal: 8), child: w);
+    final top = r.slice == 1 ? 6.0 : 0.0, bottom = r.slice == 3 ? 12.0 : 0.0;
+    return PanelSlice(p: p, slice: r.slice, child: Padding(padding: EdgeInsets.fromLTRB(r.inBox ? 16 : 8, top, 8, bottom), child: w));
+  }
+
+  /// Container header: name, "SUB · n servers", expiry, Update button (spins while downloading), arrow (expand / hide).
+  Widget _subHeader(BuildContext c, _Row r) {
+    final p = c.pal, sub = r.sub!;
+    final expired = sub.expired || (sub.expire > 0 && DateTime.now().millisecondsSinceEpoch ~/ 1000 >= sub.expire);
+    final ex = sub.expire > 0 ? '${expired ? 'Expired' : 'Expires'} ${Subs.fmtDate(sub.expire)} · ${Subs.relative(sub.expire)}' : '';
+    final upd = st.updating.contains(sub.id);
+    return GestureDetector(
+      onTap: () { sub.collapsed = !sub.collapsed; st.changed(); },
+      onLongPressStart: (d) { final g = st.group(sub.groupId); if (g != null) chipMenu(g, d.globalPosition); },
+      child: Container(margin: const EdgeInsets.only(top: 4, bottom: 8),
+        decoration: BoxDecoration(borderRadius: BorderRadius.circular(16), color: p.card),
+        child: DecoratedBox(
+          decoration: BoxDecoration(borderRadius: BorderRadius.circular(16),
+              gradient: LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight, colors: [p.a.withOpacity(.22), p.b.withOpacity(.10)])),
+          child: Padding(padding: const EdgeInsets.fromLTRB(12, 11, 4, 11), child: Row(children: [
+            Container(width: 40, height: 40, decoration: BoxDecoration(borderRadius: BorderRadius.circular(12), gradient: p.grad),
+                child: const Icon(Icons.inbox_outlined, color: Colors.white, size: 20)),
+            const SizedBox(width: 12),
+            Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(sub.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(color: p.tx, fontSize: 16, fontWeight: FontWeight.w700)),
+              Padding(padding: const EdgeInsets.only(top: 1), child: Text('SUB · ${r.count == 1 ? '1 server' : '${r.count} servers'}', maxLines: 1, style: TextStyle(color: p.mut, fontSize: 12))),
+              if (ex.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 2), child: Text(ex, maxLines: 1, overflow: TextOverflow.ellipsis,
+                  style: TextStyle(color: expired ? Palette.bad : p.a, fontSize: 12, fontWeight: FontWeight.w700))),
+            ])),
+            GestureDetector(behavior: HitTestBehavior.opaque, onTap: upd ? null : () => _updateSub(sub),
+                child: SizedBox(width: 40, height: 40, child: Center(child: SpinIcon(icon: Icons.refresh_rounded, size: 21, color: p.a, spinning: upd)))),
+            SizedBox(width: 34, height: 40, child: Center(child: AnimatedRotation(turns: sub.collapsed ? -0.25 : 0, duration: const Duration(milliseconds: 220),
+                curve: Curves.decelerate, child: Icon(Icons.expand_more_rounded, color: p.mut, size: 24)))),
+          ])))));
+  }
+
+  /// Open subscription folder: "SUB · n servers", expiry date and the Update button.
+  Widget _subBar(BuildContext c) {
+    final gid = st.currentGroup;
+    final sub = gid == null ? null : st.subs.where((s) => s.groupId == gid).firstOrNull;
+    if (sub == null) return const SizedBox.shrink();
+    final p = c.pal, n = st.count(gid);
+    var text = 'SUB · ${n == 1 ? '1 server' : '$n servers'}';
+    var col = p.mut;
+    if (sub.expire > 0) {
+      final expired = sub.expired || DateTime.now().millisecondsSinceEpoch ~/ 1000 >= sub.expire;
+      text += '\n${expired ? 'Expired' : 'Expires'} ${Subs.fmtDate(sub.expire)} · ${Subs.relative(sub.expire)}';
+      if (expired) col = Palette.bad;
+    }
+    final upd = st.updating.contains(sub.id);
+    return Padding(padding: const EdgeInsets.fromLTRB(20, 0, 16, 6), child: Row(children: [
+      Expanded(child: Text(text, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(color: col, fontSize: 12.5))),
+      const SizedBox(width: 8),
+      GestureDetector(behavior: HitTestBehavior.opaque, onTap: upd ? null : () => _updateSub(sub),
+        child: AnimatedOpacity(duration: const Duration(milliseconds: 150), opacity: upd ? .55 : 1, child: SizedBox(height: 34, child: Padding(padding: const EdgeInsets.fromLTRB(10, 0, 12, 0),
+          child: Row(children: [
+            SpinIcon(icon: Icons.refresh_rounded, size: 18, color: p.a, spinning: upd),
+            const SizedBox(width: 6),
+            Text(upd ? 'Updating…' : 'Update', style: TextStyle(color: p.mut, fontSize: 13, fontWeight: FontWeight.w700)),
+          ]))))),
+    ]));
   }
 
   Widget _header(BuildContext c) {
@@ -232,7 +359,7 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
         child: SizedBox(width: 40, height: 40, child: Center(child: AnimatedBuilder(animation: drawerAc,
           builder: (_, __) => CustomPaint(size: const Size(18, 14), painter: _BarsPainter(p.tx, Curves.easeOut.transform(drawerAc.value))))))),
       const SizedBox(width: 8),
-      _logo(38, radius: 11, shadow: true),
+      AnimLogo(size: 42, angry: st.status == VpnStatus.error),
       const SizedBox(width: 12),
       Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         ShaderMask(shaderCallback: (r) => p.grad.createShader(r), child: const Text('ANAJAK VPN', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800, letterSpacing: .3, color: Colors.white))),
@@ -252,7 +379,7 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
 
   Widget _banner(BuildContext c) {
     final p = c.pal;
-    final isSub = Subs.urlIn(clip) != null;
+    final isSub = _subUrlOf(clip) != null;
     return Container(margin: const EdgeInsets.fromLTRB(16, 0, 16, 10), padding: const EdgeInsets.fromLTRB(14, 8, 8, 8),
       decoration: BoxDecoration(color: p.card, borderRadius: BorderRadius.circular(16), border: Border.all(color: p.a.withOpacity(.35))),
       child: Row(children: [
@@ -279,7 +406,7 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
             Text('$n', style: TextStyle(color: on ? Colors.white70 : p.mut, fontSize: 12)),
           ]))));
     }
-    return SizedBox(height: 42, child: ListView(scrollDirection: Axis.horizontal, padding: const EdgeInsets.symmetric(horizontal: 16), children: [
+    return SizedBox(height: 42, child: ListView(controller: chipsCtl, scrollDirection: Axis.horizontal, padding: const EdgeInsets.symmetric(horizontal: 16), children: [
       chip('All', null, st.servers.length), for (final g in st.groups) chip(g.name, g.id, st.count(g.id), g),
     ]));
   }
@@ -300,12 +427,14 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
     ])));
   }
 
-  Widget _card(BuildContext c, ServerEntry e) {
+  Widget _card(BuildContext c, ServerEntry e, {bool inBox = false}) {
     final p = c.pal;
     final pr = e.profile;
     final sel = e.id == st.selectedId;
     final active = st.status == VpnStatus.connected && st.connectedId == e.id;
-    final gname = st.currentGroup == null ? st.group(e.groupId)?.name : null;
+    final gname = st.currentGroup == null && !inBox ? st.group(e.groupId)?.name : null;
+    final fromSub = e.subId != null && !pr.notice;
+    final noDel = st.noDelete(e);
     String pingText = e.pingMs == ServerEntry.pingTesting ? '…' : e.pingMs == ServerEntry.pingFailed ? 'Timeout' : e.pingMs >= 0 ? '${e.pingMs} ms' : 'Test';
     final pingCol = e.pingMs >= 0 ? (e.pingMs < 400 ? Palette.ok : e.pingMs < 1000 ? Palette.warn : Palette.bad) : e.pingMs == ServerEntry.pingFailed ? Palette.bad : p.mut;
     Widget tag(String t, Color fg) => Container(padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
@@ -313,13 +442,15 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
         child: Text(t, style: TextStyle(color: fg, fontSize: 11, fontWeight: FontWeight.w700)));
     final shortG = gname == null ? null : (gname.runes.length <= 5 ? gname : '${String.fromCharCodes(gname.runes.take(5))}...');
     final card = GestureDetector(
-      onTap: () { if (pr.notice) { toast('Renew it, then update the subscription'); } else { st.select(e.id); _waveCenter = st.visible().indexOf(e); wave.forward(from: 0); } },
+      onTap: () { if (pr.notice) { toast('Renew it, then update the subscription'); } else { st.select(e.id); _waveCenter = _cur.indexWhere((x) => x.e == e); wave.forward(from: 0); } },
       onLongPressStart: (d) => cardMenu(e, d.globalPosition),
       child: Container(margin: const EdgeInsets.only(bottom: 7),
         decoration: BoxDecoration(borderRadius: BorderRadius.circular(14), color: p.card),
         child: Stack(children: [
           if (sel) Positioned.fill(child: DecoratedBox(decoration: BoxDecoration(borderRadius: BorderRadius.circular(14),
-              gradient: LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight, colors: [p.a.withOpacity(.18), p.b.withOpacity(.11)])))),
+              gradient: LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight, colors: [p.a.withOpacity(.18), p.b.withOpacity(.11)]))))
+          else if (fromSub) Positioned.fill(child: DecoratedBox(decoration: BoxDecoration(borderRadius: BorderRadius.circular(14),      // faint accent tint, like a container
+              gradient: LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight, colors: [p.a.withOpacity(.07), p.b.withOpacity(.03)])))),
           Positioned(left: 0, top: 0, bottom: 0, child: Center(child: TweenAnimationBuilder<double>(
               key: ValueKey('bar${e.id}$sel'), tween: Tween(begin: sel ? 0 : 1, end: sel ? 1 : 0), duration: const Duration(milliseconds: 380), curve: Curves.elasticOut,
               builder: (_, v, __) => sel ? Transform.scale(scaleY: v, child: Container(width: 4, height: 24,
@@ -327,7 +458,15 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
                       gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [p.a, p.b])))) : const SizedBox.shrink()))),
           Padding(padding: const EdgeInsets.fromLTRB(14, 9, 6, 9), child: Row(children: [
             Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text(pr.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(color: pr.notice ? Palette.bad : p.tx, fontSize: 14, fontWeight: FontWeight.w700)),
+              Row(children: [
+                Expanded(child: Text(pr.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(color: pr.notice ? Palette.bad : p.tx, fontSize: 14, fontWeight: FontWeight.w700))),
+                if (fromSub && !inBox) Container(margin: const EdgeInsets.only(left: 8), padding: const EdgeInsets.fromLTRB(7, 2, 8, 2),
+                    decoration: BoxDecoration(borderRadius: BorderRadius.circular(99), gradient: LinearGradient(colors: [p.a.withOpacity(.20), p.b.withOpacity(.12)])),
+                    child: Row(mainAxisSize: MainAxisSize.min, children: [
+                      Icon(Icons.inbox_outlined, size: 11, color: p.a), const SizedBox(width: 4),
+                      Text('SUB', style: TextStyle(color: p.a, fontSize: 10, fontWeight: FontWeight.w800)),
+                    ])),
+              ]),
               if (pr.notice) Padding(padding: const EdgeInsets.only(top: 2), child: Text('Renew it, then update the subscription', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(color: p.mut, fontSize: 13))),
               const SizedBox(height: 5),
               Row(children: [
@@ -343,10 +482,10 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
               _ic(p, Icons.edit_outlined, () => showSheet(context, (_) => EditServerSheet(st, e, () => setState(() {})))),
               _ic(p, Icons.ios_share, () => share(e)),
             ],
-            _ic(p, Icons.delete_outline, () => deleteServer(e), col: Palette.bad),
+            if (!noDel) _ic(p, Icons.delete_outline, () => deleteServer(e), col: Palette.bad),
           ])),
         ])));
-    return Dismissible(key: ValueKey('d${e.id}'), direction: DismissDirection.endToStart,
+    return Dismissible(key: ValueKey('d${e.id}'), direction: noDel ? DismissDirection.none : DismissDirection.endToStart,
         confirmDismiss: (_) async { if (st.status == VpnStatus.connected && st.connectedId == e.id) { toast('Disconnect before deleting this server'); return false; } return true; },
         onDismissed: (_) => deleteServer(e), background: Container(margin: const EdgeInsets.only(bottom: 7), decoration: BoxDecoration(color: Palette.bad.withOpacity(.2), borderRadius: BorderRadius.circular(14)), alignment: Alignment.centerRight, padding: const EdgeInsets.only(right: 22), child: const Icon(Icons.delete_outline, color: Palette.bad)), child: card);
   }
@@ -388,7 +527,7 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
           final ringA = (on || busy) ? startA * (1 - .5 * ease) : 0.0;
           final popScale = 0.9 + 0.1 * Curves.easeOutBack.transform(pop.value);   // quick overshoot pop on state change
           final dx = shake.isAnimating ? math.sin(shake.value * math.pi * 6) * 14 * (1 - shake.value) : 0.0;
-          return SizedBox(width: 74, height: 74, child: Stack(alignment: Alignment.center, children: [
+          return SizedBox(width: 74, height: 74, child: Stack(alignment: Alignment.center, clipBehavior: Clip.none, children: [
             Container(width: 60 * ringScale, height: 60 * ringScale, decoration: BoxDecoration(shape: BoxShape.circle, color: (on ? Palette.ok : p.a).withOpacity(ringA))),
             Transform.translate(offset: Offset(dx, 0), child: Transform.scale(scale: popScale, child: AnimatedOpacity(duration: const Duration(milliseconds: 200), opacity: busy ? .6 : 1,
               child: Container(width: 60, height: 60, decoration: BoxDecoration(shape: BoxShape.circle, gradient: on ? const LinearGradient(colors: [Palette.ok, Palette.ok2]) : p.grad,
@@ -414,7 +553,7 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
         ])),
         section('Servers'),
         item(Icons.content_paste, 'Import from clipboard', importFromClipboard),
-        item(Icons.inbox_outlined, 'Import subscription URL', () => showSheet(context, (_) => SubscriptionSheet(st, (m) => toast(m)))),
+        item(Icons.inbox_outlined, 'Import subscription URL', () => showSheet(context, (_) => SubscriptionSheet(st, _subDone))),
         item(Icons.add, 'Add server manually', () => showSheet(context, (_) => EditServerSheet(st, null, () => setState(() {})))),
         section('Device'),
         item(Icons.link, 'HWID  ${st.deviceUuid}', () { Clipboard.setData(ClipboardData(text: st.deviceUuid)); toast('HWID copied'); }),
@@ -463,21 +602,23 @@ class _Wave extends StatelessWidget {
   const _Wave({required this.ctl, required this.center, required this.index, required this.child});
   @override
   Widget build(BuildContext c) {
-    if (center < 0) return child;
     final d = (index - center).abs();
-    if (d > 8) return child;
     return AnimatedBuilder(animation: ctl, child: child, builder: (_, ch) {
       final t = ctl.value;
-      if (!ctl.isAnimating && t >= 1) return ch!;
-      if (d == 0) {
-        final k = t < .25 ? 1 - .035 * Curves.decelerate.transform(t / .25) : .965 + .035 * Curves.easeOutBack.transform((t - .25) / .75);
-        return Transform.scale(scale: k, child: ch);
+      var m = Matrix4.identity();
+      if (center >= 0 && d <= 8 && (ctl.isAnimating || t < 1)) {
+        if (d == 0) {
+          final k = t < .25 ? 1 - .035 * Curves.decelerate.transform(t / .25) : .965 + .035 * Curves.easeOutBack.transform((t - .25) / .75);
+          m = Matrix4.diagonal3Values(k, k, 1);
+        } else {
+          final delay = d * 40 / 620.0;
+          final u = ((t - delay) / (1 - delay)).clamp(0.0, 1.0);
+          final amp = 8 * (1 - d * .09);
+          final y = u < .3 ? amp * Curves.decelerate.transform(u / .3) : amp * (1 - Curves.easeOutBack.transform((u - .3) / .7));
+          m = Matrix4.translationValues(0, y, 0);
+        }
       }
-      final delay = d * 40 / 620.0;
-      final u = ((t - delay) / (1 - delay)).clamp(0.0, 1.0);
-      final amp = 8 * (1 - d * .09);
-      final y = u < .3 ? amp * Curves.decelerate.transform(u / .3) : amp * (1 - Curves.easeOutBack.transform((u - .3) / .7));
-      return Transform.translate(offset: Offset(0, y), child: ch);
+      return Transform(alignment: Alignment.center, transform: m, child: ch);   // one stable wrapper: the card never remounts
     });
   }
 }
@@ -497,4 +638,13 @@ class _DrawerIn extends StatelessWidget {
         return Opacity(opacity: e, child: Transform.translate(offset: Offset(-16 * (1 - e), -12 * (1 - e)), child: ch));
       }, child: child);
   }
+}
+
+/// One line of the server list: a server, or (All view) a subscription container header.
+/// [slice] is the part of the soft panel the line sits on: 0 none, 1 top (the header), 2 middle, 3 bottom.
+class _Row {
+  final ServerEntry? e; final Subscription? sub; final int count, slice; final bool inBox;
+  const _Row.server(this.e, {this.inBox = false, this.slice = 0}) : sub = null, count = 0;
+  const _Row.header(this.sub, this.count, {this.slice = 0}) : e = null, inBox = false;
+  String get id => e != null ? 'e${e!.id}' : 'h${sub!.id}';
 }

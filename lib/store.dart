@@ -6,6 +6,7 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'err_text.dart';
 import 'native.dart';
 import 'profile.dart';
 
@@ -28,10 +29,11 @@ class Subscription {
   String pin;
   String? groupId;
   int expire; // unix s
-  Subscription(this.id, this.url, this.name, {this.lastOk = 0, this.insecure = false, this.pin = '', this.groupId, this.expire = 0, this.encrypted = false, this.expired = false});
+  bool collapsed; // the container in the "All" list is folded: its servers are hidden
+  Subscription(this.id, this.url, this.name, {this.lastOk = 0, this.insecure = false, this.pin = '', this.groupId, this.expire = 0, this.encrypted = false, this.expired = false, this.collapsed = false});
 }
 
-class ImportResult { final int added, duplicates, invalid; ImportResult(this.added, this.duplicates, this.invalid); }
+class ImportResult { final int added, duplicates, invalid; final List<String> newIds; ImportResult(this.added, this.duplicates, this.invalid, [this.newIds = const []]); }
 
 class SubResult {
   final int added, removed, invalid, wrongDevice, expire;
@@ -73,7 +75,7 @@ class AppStore extends ChangeNotifier {
   final List<ServerGroup> groups = [];
   final List<Subscription> subs = [];
   String? currentGroup, selectedId;
-  String dns1 = '8.8.8.8', dns2 = '8.8.4.4';
+  String dns1 = '8.8.8.8', dns2 = '1.1.1.1';
   bool dnsOn = true, bypassLan = true, dnsCache = true;
   int congestion = ccBbr;
   String themeId = defaultTheme;
@@ -89,7 +91,7 @@ class AppStore extends ChangeNotifier {
   Timer? _auto, _connTimer;
   final _rnd = Random.secure();
 
-  static final _linkRe = RegExp(r'''ajk://[^\s"'<>]+''', caseSensitive: false);
+  static final _linkRe = RegExp(r'''(?:ajk|vless|vmess)://[^\s"'<>]+''', caseSensitive: false);
 
   // ------------------------------------------------------------------ init / save
   Future<void> init() async {
@@ -112,7 +114,7 @@ class AppStore extends ChangeNotifier {
     }
     try { for (final o in jsonDecode(_p.getString('subscriptions') ?? '[]')) {
       subs.add(Subscription(o['id'], o['url'], o['name'] ?? 'Subscription', lastOk: o['ok'] ?? 0, insecure: o['insecure'] ?? false, pin: o['pin'] ?? '',
-          groupId: (o['gid'] ?? '') == '' ? null : o['gid'], expire: o['exp'] ?? 0, encrypted: o['enc'] ?? false, expired: o['expired'] ?? false));
+          groupId: (o['gid'] ?? '') == '' ? null : o['gid'], expire: o['exp'] ?? 0, encrypted: o['enc'] ?? false, expired: o['expired'] ?? false, collapsed: o['col'] ?? false));
     } } catch (_) {}
     try { for (final o in jsonDecode(_p.getString('groups') ?? '[]')) { groups.add(ServerGroup(o['id'], o['name'])); } } catch (_) {}
     try { for (final o in jsonDecode(_p.getString('servers') ?? '[]')) {
@@ -159,7 +161,7 @@ class AppStore extends ChangeNotifier {
     _p.setString('servers', jsonEncode([for (final s in servers) {'id': s.id, 'link': s.profile.toLink(), if (s.groupId != null) 'group': s.groupId, if (s.subId != null) 'sub': s.subId}]));
     _p.setString('groups', jsonEncode([for (final g in groups) {'id': g.id, 'name': g.name}]));
     _p.setString('subscriptions', jsonEncode([for (final x in subs) {'id': x.id, 'url': x.url, 'name': x.name, 'ok': x.lastOk, 'insecure': x.insecure,
-      'pin': x.pin, 'gid': x.groupId ?? '', 'exp': x.expire, 'enc': x.encrypted, 'expired': x.expired}]));
+      'pin': x.pin, 'gid': x.groupId ?? '', 'exp': x.expire, 'enc': x.encrypted, 'expired': x.expired, 'col': x.collapsed}]));
     if (currentGroup == null) { _p.remove('cur_group'); } else { _p.setString('cur_group', currentGroup!); }
     if (selectedId == null) { _p.remove('selected'); } else { _p.setString('selected', selectedId!); }
     _p.setString('dns1', dns1); _p.setString('dns2', dns2); _p.setBool('bypass_lan', bypassLan); _p.setInt('congestion', congestion);
@@ -174,9 +176,17 @@ class AppStore extends ChangeNotifier {
   ServerGroup? group(String? id) { if (id == null) return null; for (final g in groups) { if (g.id == id) return g; } return null; }
   bool allowedHere(Profile p) => p.bind.isEmpty || p.bind == deviceUuid;
 
-  ServerEntry add(Profile p, {bool select = false, String? groupId, bool useCurrent = true}) {
+  /// A server that came from an encrypted subscription (ajk://L1 / L2 links): it cannot be deleted one by one (remove the whole subscription instead).
+  bool noDelete(ServerEntry e) {
+    final sid = e.subId;
+    if (sid == null) return false;
+    return e.profile.lock || subs.any((x) => x.id == sid && x.encrypted);
+  }
+
+  /// New servers show on TOP of the list ([at] = 0) unless [at] says otherwise.
+  ServerEntry add(Profile p, {bool select = false, String? groupId, bool useCurrent = true, int at = 0}) {
     final e = ServerEntry(_newId(), p, groupId: useCurrent ? (groupId ?? currentGroup) : groupId);
-    servers.add(e);
+    servers.insert(at.clamp(0, servers.length), e);
     if (select || selectedId == null) selectedId = e.id;
     save();
     return e;
@@ -195,7 +205,8 @@ class AppStore extends ChangeNotifier {
   bool groupExists(String name, [String? except]) => groups.any((g) => g.id != except && g.name.toLowerCase() == name.trim().toLowerCase());
   static const maxGroupName = 24;
   static String fitGroupName(String n) { final r = n.trim().runes.toList(); return String.fromCharCodes(r.length > maxGroupName ? r.take(maxGroupName) : r).trim(); }
-  ServerGroup addGroup(String name) { final g = ServerGroup(_newId(), fitGroupName(name)); groups.add(g); save(); return g; }
+  /// [top]: the new folder is the first one in the folder bar (used for a new subscription), else it goes last.
+  ServerGroup addGroup(String name, {bool top = false}) { final g = ServerGroup(_newId(), fitGroupName(name)); if (top) { groups.insert(0, g); } else { groups.add(g); } save(); return g; }
   void renameGroup(String id, String name) {
     group(id)?.name = fitGroupName(name);
     for (final s in subs) { if (s.groupId == id) s.name = fitGroupName(name); }
@@ -245,10 +256,13 @@ class AppStore extends ChangeNotifier {
     return links;
   }
 
+  /// A server's link without its name and expiry: the same server stays the same after renaming ("AJK (1)") or a subscription end date.
+  static String linkKey(Profile p) { final c = p.copy()..name = ''..exp = 0; return c.toLink(); }
+
   Future<bool> hasNewLinks(String text) async {
-    final known = servers.map((s) => s.profile.toLink()).toSet();
+    final known = servers.map((s) => linkKey(s.profile)).toSet();
     for (final l in extractLinks(text)) {
-      try { if (!known.contains((await Profile.parseAsync(l)).toLink())) return true; } catch (_) {}
+      try { if (!known.contains(linkKey(await Profile.parseAsync(l)))) return true; } catch (_) {}
     }
     return false;
   }
@@ -264,8 +278,9 @@ class AppStore extends ChangeNotifier {
     return '$base ($i)';
   }
 
-  Future<ImportResult> importText(String text, {String? subId, int defaultExp = 0, String? groupId, bool useCurrent = true}) async {
+  Future<ImportResult> importText(String text, {String? subId, int defaultExp = 0, String? groupId, bool useCurrent = true, int insertAt = 0}) async {
     wrongDevice = 0;
+    final newIds = <String>[];
     var added = 0, dup = 0, bad = 0;
     final batch = <String>{};
     var first = true;
@@ -276,13 +291,15 @@ class AppStore extends ChangeNotifier {
         if (!batch.add(p.toLink())) { dup++; continue; }
         if (defaultExp > 0 && p.exp == 0) p.exp = defaultExp;
         p.name = uniqueName(p.name);
-        add(p, select: first, groupId: groupId, useCurrent: useCurrent).subId = subId;
+        // new servers go on TOP of the list, in the order of the import (first link = first card)
+        final e = add(p, select: first, groupId: groupId, useCurrent: useCurrent, at: insertAt + added);
+        e.subId = subId; newIds.add(e.id);
         first = false; added++;
       } catch (_) { bad++; }
     }
     if (subId != null) save();
     notifyListeners();
-    return ImportResult(added, dup, bad);
+    return ImportResult(added, dup, bad, newIds);
   }
 
   String exportAll() => servers.where((s) => !s.profile.lock).map((s) => s.profile.toLink(true)).join('\n');
@@ -331,7 +348,7 @@ class AppStore extends ChangeNotifier {
     if (p.notice) { err = 'Subscription expired - renew it, then update the subscription'; }
     else if (p.isExpired) { err = 'This server has expired'; }
     else if (!allowedHere(p)) { err = 'This server is locked to another device'; }
-    if (err != null) { status = VpnStatus.error; error = err; notifyListeners(); return; }
+    if (err != null) { status = VpnStatus.error; error = ErrText.clean(err); notifyListeners(); return; }
     status = VpnStatus.connecting; error = null; connectedId = e.id; notifyListeners();
     final cfg = jsonEncode({'profile': p.toNative(), 'dns': dnsServers(), 'bypassLan': bypassLan, 'congestion': congestion,
       'dnsCache': dnsCache, 'deviceId': deviceUuid, 'deviceName': deviceName});
@@ -340,7 +357,7 @@ class AppStore extends ChangeNotifier {
       if (status == VpnStatus.connecting) { status = VpnStatus.error; error ??= 'Connection failed'; Native.disconnect(); notifyListeners(); }
     });
     try { await Native.connect(cfg, p.lock ? 'ANAJAK VPN' : p.name); }
-    catch (ex) { status = VpnStatus.error; error = ex is PlatformException ? (ex.message ?? 'VPN error') : '$ex'; notifyListeners(); }
+    catch (ex) { status = VpnStatus.error; error = ErrText.clean(ex is PlatformException ? (ex.message ?? 'VPN error') : '$ex'); notifyListeners(); }
   }
 
   Future<void> disconnect() async {
@@ -377,7 +394,7 @@ class AppStore extends ChangeNotifier {
       default:
         connectedAt = null; upBytes = 0; downBytes = 0;
         final er = ev['error'] as String?;
-        if (er != null && (prev == VpnStatus.connecting || prev == VpnStatus.connected)) { status = VpnStatus.error; error = er; _connTimer?.cancel(); }
+        if (er != null && (prev == VpnStatus.connecting || prev == VpnStatus.connected)) { status = VpnStatus.error; error = ErrText.clean(er); _connTimer?.cancel(); }
         else if (prev == VpnStatus.connecting) { /* the extension has not reported yet: stay "connecting" (timeout below) */ }
         else if (prev == VpnStatus.connected) { status = VpnStatus.idle; }
     }
@@ -385,6 +402,17 @@ class AppStore extends ChangeNotifier {
   }
 
   // ------------------------------------------------------------------ subscriptions
+  /// Ids of subscriptions that are being downloaded right now (the container header / Update button spin).
+  final Set<String> updating = {};
+
+  /// Manual "Update subscription" (button, container header, long-press menu).
+  Future<SubResult> updateSub(Subscription sub) async {
+    if (updating.contains(sub.id)) return SubResult(0, 0, 0, 0, 0, error: 'Already updating');
+    updating.add(sub.id); notifyListeners();
+    try { return await Subs.update(this, sub); }
+    finally { updating.remove(sub.id); notifyListeners(); }
+  }
+
   Future<void> autoUpdate() async {
     if (subs.isEmpty) return;
     final r = await Subs.autoUpdate(this);
@@ -402,7 +430,36 @@ class Subs {
   static const _autoSec = 3600, _retrySec = 300, _recheckSec = 900;
   static final _lastTry = <String, int>{};
 
-  static bool validUrl(String u) { final x = u.trim(); return (x.toLowerCase().startsWith('https://') || x.toLowerCase().startsWith('http://')) && x.length > 10 && !x.contains(' '); }
+  /// Only https:// (plain http:// is refused: the request carries the device ID).
+  static bool validUrl(String u) { final x = u.trim(); return x.toLowerCase().startsWith('https://') && x.length > 10 && !x.contains(' '); }
+
+  /// Same subscription URL, however it was written: spaces, upper / lower case of scheme and host, #fragment, trailing "/", {hwid} filled in.
+  static bool sameUrl(AppStore st, String a, String b) => _norm(st, a) == _norm(st, b);
+  static String _norm(AppStore st, String u) {
+    var x = u.trim().replaceAll(RegExp(r'\{hwid\}', caseSensitive: false), st.deviceUuid);
+    final h = x.indexOf('#'); if (h >= 0) x = x.substring(0, h);
+    final i = x.indexOf('://');
+    if (i > 0) {
+      final rest = x.substring(i + 3);
+      final sl = rest.indexOf(RegExp(r'[/?]'));
+      final host = sl < 0 ? rest : rest.substring(0, sl);
+      x = '${x.substring(0, i).toLowerCase()}://${host.toLowerCase()}${sl < 0 ? '' : rest.substring(sl)}';
+    }
+    return x.replaceAll('/?', '?').replaceAll(RegExp(r'/+$'), '');
+  }
+
+  /// Deep link of a panel's AJKVPN "Import" button / QR code: ajk://sub?url=<https URL>&name=<title> (also ajk://install-sub?...). Returns the URL.
+  static String? deepLink(String text) {
+    final t = text.trim();
+    if (!RegExp(r'^ajk://(sub|install-sub)\?', caseSensitive: false).hasMatch(t)) return null;
+    var q = t.substring(t.indexOf('?') + 1);
+    final h = q.indexOf('#'); if (h >= 0) q = q.substring(0, h);
+    for (final kv in q.split('&')) {
+      if (!kv.toLowerCase().startsWith('url=')) continue;
+      try { final u = Uri.decodeComponent(kv.substring(4)).trim(); return validUrl(u) ? u : null; } catch (_) { return null; }
+    }
+    return null;
+  }
   static String? urlIn(String? text) { final t = (text ?? '').trim(); return t.isNotEmpty && !RegExp(r'\s').hasMatch(t) && validUrl(t) ? t : null; }
 
   static String fmtDate(int sec) {
@@ -451,8 +508,12 @@ class Subs {
       await for (final c in resp) { bytes.addAll(c); if (bytes.length > _maxBytes) throw Exception('Subscription is too large'); }
       final text = utf8.decode(bytes, allowMalformed: true);
       if (resp.statusCode < 200 || resp.statusCode > 299) {
-        final why = text.trim();
-        throw Exception(why.isNotEmpty && why.length <= 120 && !why.contains('<') ? 'Server says: $why' : 'HTTP ${resp.statusCode}');
+        // the panel may explain itself (device limit, expired ...): first line only (the panel adds a second-language copy below)
+        final t = text.trim();
+        String? why;
+        if (t.isNotEmpty && !t.contains('<')) { why = t.split('\n').map((x) => x.trim()).firstWhere((x) => x.isNotEmpty, orElse: () => ''); if (why.length > 160) why = why.substring(0, 160); if (why.isEmpty) why = null; }
+        final hint = resp.statusCode == 403 && why == null ? ' — the panel refused this connection' : '';
+        throw Exception(why != null ? 'Server says: $why' : 'HTTP ${resp.statusCode}$hint');
       }
       var exp = 0;
       final ui = resp.headers.value('Subscription-Userinfo');
@@ -468,13 +529,13 @@ class Subs {
     } finally { client.close(force: true); }
   }
 
-  static String _msg(Object e) => e is _SslTrust ? e.m : e.toString().replaceFirst('Exception: ', '');
+  static String _msg(Object e) => e is _SslTrust ? e.m : (ErrText.clean(e.toString().replaceFirst('Exception: ', '')) ?? 'Download failed');
   static bool _isExpiredMsg(String? m) => m != null && m.toLowerCase().startsWith('server says') && m.toLowerCase().contains('expired');
 
   static Future<SubPreview> preview(AppStore st, String url, String name, {bool insecure = false}) async {
     final u = url.trim();
-    if (!validUrl(u)) return SubPreview(u, name, insecure, '', 0, 0, 0, 0, false, false, false, error: 'Enter a valid http(s):// subscription URL');
-    final old = st.subs.where((s) => s.url.toLowerCase() == u.toLowerCase()).firstOrNull;
+    if (!validUrl(u)) return SubPreview(u, name, insecure, '', 0, 0, 0, 0, false, false, false, error: 'Enter a valid https:// subscription URL (plain http:// is not allowed)');
+    final old = st.subs.where((s) => sameUrl(st, s.url, u)).firstOrNull;
     final ins = insecure || (old?.insecure ?? false);
     Fetched f;
     try { f = await _fetch(st, u, ins, old?.pin ?? ''); }
@@ -505,7 +566,7 @@ class Subs {
   static Future<SubResult> commit(AppStore st, SubPreview pv) async {
     final f = pv.fetched;
     if (f == null) return SubResult(0, 0, 0, 0, 0, error: pv.error ?? 'Nothing to add');
-    final old = st.subs.where((s) => s.url.toLowerCase() == pv.url.toLowerCase()).firstOrNull;
+    final old = st.subs.where((s) => sameUrl(st, s.url, pv.url)).firstOrNull;
     if (old != null) { if (pv.insecure) old.insecure = true; return _apply(st, old, f, false); }
     final sub = Subscription(st._newId(), pv.url, pv.name.trim(), insecure: pv.insecure && pv.url.toLowerCase().startsWith('https'));
     return _apply(st, sub, f, true);
@@ -533,16 +594,18 @@ class Subs {
   static Future<SubResult> _apply(AppStore st, Subscription sub, Fetched f, bool isNew) async {
     if (sub.insecure && sub.pin.isEmpty && f.fp.isNotEmpty) sub.pin = f.fp;          // trust on first use
     if (st.extractLinks(f.body).isEmpty) return SubResult(0, 0, 0, 0, 0, error: 'No ajk:// links in this subscription');
-    if (sub.name.trim().isEmpty) { sub.name = f.title.isNotEmpty ? f.title : (Uri.tryParse(sub.url)?.host ?? 'Subscription'); }
+    if (sub.name.trim().isEmpty) { sub.name = f.title.isNotEmpty ? f.title : 'Subscription'; }     // "Subscription" unless the provider names it
     final keepSel = st.selected?.subId == sub.id ? st.selected?.profile.toLink() : null;
     final old = st.servers.where((s) => s.subId == sub.id).toList();
+    // a NEW subscription shows on top of the list; an update keeps the place its servers already had
+    final at = isNew ? 0 : max(0, st.servers.indexWhere((s) => s.subId == sub.id));
     st.servers.removeWhere((s) => s.subId == sub.id);
     final existing = isNew ? null : (st.group(sub.groupId) ?? st.groups.where((g) => g.name.toLowerCase() == sub.name.toLowerCase() && !st.subs.any((o) => o.id != sub.id && o.groupId == g.id)).firstOrNull);
-    final g = existing ?? st.addGroup(_uniqueGroupName(st, sub.name));
+    final g = existing ?? st.addGroup(_uniqueGroupName(st, sub.name), top: true);      // a new subscription folder is the first one in the bar
     sub.groupId = g.id; sub.name = g.name;
-    final r = await st.importText(f.body, subId: sub.id, defaultExp: f.expire, groupId: g.id, useCurrent: false);
+    final r = await st.importText(f.body, subId: sub.id, defaultExp: f.expire, groupId: g.id, useCurrent: false, insertAt: at);
     if (r.added == 0) {                                  // nothing usable: keep what the user had
-      st.servers.addAll(old);
+      st.servers.insertAll(at.clamp(0, st.servers.length), old);        // back where they were
       if (existing == null) st.removeGroup(g.id);
       st.save();
       return SubResult(0, 0, r.invalid, st.wrongDevice, f.expire, error: st.wrongDevice > 0 ? 'These links are locked to another device HWID' : 'No valid server in this subscription');
@@ -570,8 +633,9 @@ class Subs {
     final old = st.servers.where((s) => s.subId == sub.id).toList();
     final exp = sub.expire > 0 ? sub.expire : old.fold<int>(0, (m, s) => max(m, s.profile.exp));
     final gid = st.group(sub.groupId)?.id;
+    final at = max(0, st.servers.indexWhere((s) => s.subId == sub.id));
     st.servers.removeWhere((s) => s.subId == sub.id);
-    st.add(_notice(exp), groupId: gid, useCurrent: false).subId = sub.id;
+    st.add(_notice(exp), groupId: gid, useCurrent: false, at: at).subId = sub.id;
     sub.expire = exp; sub.expired = true;
     final cur = st.find(st.selectedId);
     if (cur == null || cur.profile.notice) st.selectedId = (st.servers.where((s) => !s.profile.notice).firstOrNull ?? st.servers.firstOrNull)?.id;

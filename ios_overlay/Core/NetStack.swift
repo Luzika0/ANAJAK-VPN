@@ -15,6 +15,7 @@ final class NetStack {
     let upstream: Upstream
     private let l = NSLock()
     private var flows = [Key: TcpFlow]()
+    private var udpFlows = [Key: UdpFlow]()
     private var ipId = Int.random(in: 0...0xffff)
     private var timer: DispatchSourceTimer?
     private(set) var dns: DnsProxy!
@@ -45,6 +46,7 @@ final class NetStack {
     func stop() {
         l.lock(); stopped = true; let all = Array(flows.values); flows.removeAll(); l.unlock()
         timer?.cancel(); timer = nil
+        closeUdp(idleSince: .distantFuture)
         for f in all { f.shutdownSilently() }
         dns.shutdown()
     }
@@ -56,6 +58,18 @@ final class NetStack {
         l.lock(); let all = Array(flows.values); l.unlock()
         let t = nowMs()
         for f in all { f.tick(t) }
+        dns.tick(t)
+        closeUdp(idleSince: Date(timeIntervalSinceNow: -60))
+    }
+
+    /// The phone switched network (Wi-Fi <-> mobile data). Every tunnel socket is bound to the old path and would only fail
+    /// after minutes of silence: rebuild the DNS tunnels now and reset the app connections so apps reconnect on the new network.
+    func networkChanged() {
+        l.lock(); let s = stopped; let all = Array(flows.values); l.unlock()
+        if s { return }
+        dns.resetAll()
+        closeUdp(idleSince: .distantFuture)
+        for f in all { f.fail() }
     }
 
     // ------------------------------------------------------------------ input from TUN
@@ -139,7 +153,20 @@ final class NetStack {
         let ulen = p.u16(o + 4)
         if ulen < 8 || o + ulen > len { return }
         if dport == 53 { dns.query(cIp: src, cPort: sport, dIp: dst, q: Array(p[(o + 8)..<(o + ulen)])) }
-        // everything else (QUIC, mDNS, ...) is dropped: apps fall back to TCP
+        else if dport != 443 && dst < 0xE000_0000 {      // game / voice UDP. QUIC, multicast, broadcast stay dropped
+            let k = Key(sip: src, sport: sport, dip: dst, dport: dport)
+            l.lock()
+            var f = udpFlows[k]
+            if f == nil && !stopped && udpFlows.count < 64 { f = UdpFlow(self, k); udpFlows[k] = f }
+            l.unlock()
+            f?.send(Array(p[(o + 8)..<(o + ulen)]))
+        }
+    }
+
+    func removeUdp(_ k: Key, _ f: UdpFlow) { l.lock(); if udpFlows[k] === f { udpFlows[k] = nil }; l.unlock() }
+    private func closeUdp(idleSince: Date) {
+        l.lock(); let old = udpFlows.values.filter { $0.lastUsed < idleSince }; l.unlock()
+        for f in old { f.close() }
     }
 
     /// Sends a UDP datagram to the device (dst = app side).
@@ -153,5 +180,53 @@ final class NetStack {
         let c = Pkt.transportChecksum(b, proto: Pkt.UDP, src: fromIp, dst: toIp, segLen: 8 + n)
         b.put16(26, c == 0 ? 0xffff : c)
         sink(b)
+    }
+}
+
+/// One game / voice UDP flow: app <-> UdpTunnel. Closed after 60 s without traffic.
+final class UdpFlow {
+    private weak var stack: NetStack?
+    private let key: NetStack.Key
+    private let l = NSLock()
+    private var used = Date()
+    private var input: AsyncStream<[UInt8]>.Continuation?
+    private var task: Task<Void, Never>?
+    var lastUsed: Date { l.lock(); defer { l.unlock() }; return used }
+    private func touch() { l.lock(); used = Date(); l.unlock() }
+
+    init(_ stack: NetStack, _ key: NetStack.Key) {
+        self.stack = stack; self.key = key
+        var c: AsyncStream<[UInt8]>.Continuation?
+        let out = AsyncStream<[UInt8]>(bufferingPolicy: .bufferingNewest(64)) { c = $0 }
+        input = c
+        let up = stack.upstream
+        let host = [24, 16, 8, 0].map { String((key.dip >> UInt32($0)) & 255) }.joined(separator: ".")
+        task = Task { [weak self] in
+            do {
+                let t = try await up.openUdp(host: host, port: key.dport)
+                let reader = Task { [weak self] in
+                    while let d = try? await t.recv() {
+                        guard let me = self, let s = me.stack else { break }
+                        me.touch(); s.addDown(d.count)
+                        s.sendUdp(from: key.dip, key.dport, to: key.sip, key.sport, d)
+                    }
+                    self?.close()
+                }
+                for await d in out {
+                    try await t.send(d)
+                    self?.stack?.addUp(d.count)
+                }
+                t.close()
+                reader.cancel()
+            } catch {}
+            self?.close()
+        }
+    }
+
+    func send(_ d: [UInt8]) { touch(); input?.yield(d) }
+
+    func close() {
+        input?.finish()                     // ends the send loop, which closes the tunnel
+        stack?.removeUdp(key, self)
     }
 }

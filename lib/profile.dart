@@ -1,12 +1,14 @@
 import 'dart:convert';
 import 'package:crypto/crypto.dart';
 import 'native.dart';
+import 'v2link.dart';
 
 /// One AJK server entry (port of Profile.java).
 /// ajk://SECRET@ADDRESS:PORT?type=ws|xhttp|dns|dns2|socks5&security=none|tls&path=/ajk&host=HOST&sni=SNI&insecure=1
 ///   &proxy=HOST:PORT&payload=TEMPLATE&hostcdn=HOST&dns_type=txt|dnskey&resolver=IP:53#NAME
 class Profile {
-  static const wsT = 'ws', xhttpT = 'xhttp', dnsT = 'dns', dns2T = 'dns2', socks5T = 'socks5';
+  static const wsT = 'ws', xhttpT = 'xhttp', dnsT = 'dns', dns2T = 'dns2', socks5T = 'socks5', grpcT = 'grpc', upgradeT = 'httpupgrade', vayT = 'vaydns', v2T = 'v2ray';
+  String proto = 'vless', net = 'tcp', pubkey = '';
   static const secNone = 'none', secTls = 'tls';
   static const legacyLockSeed = 'AJK-LOCKED-LINK-KEY-v1', legacyLockAad = 'AJK-L1';
   /// Optional own lock key (same as ajkLockKey / ajkLockAad on Android). Empty = built-in key.
@@ -24,6 +26,7 @@ class Profile {
 
   Profile copy() {
     final c = Profile();
+    c.proto = proto; c.net = net; c.pubkey = pubkey;
     c.secret = secret; c.address = address; c.port = port; c.type = type; c.security = security; c.path = path;
     c.host = host; c.sni = sni; c.insecure = insecure; c.hostcdn = hostcdn; c.proxy = proxy; c.payload = payload;
     c.resolver = resolver; c.dnsType = dnsType; c.name = name; c.lock = lock; c.exp = exp; c.notice = notice; c.bind = bind;
@@ -31,6 +34,24 @@ class Profile {
   }
 
   bool get isTls => security == secTls;
+
+  /// A host name / domain (not an IP address): letters, digits, hyphens and at least one dot.
+  static bool isDomain(String s) {
+    final t = s.trim();
+    if (t.isEmpty || RegExp(r'^[\d.]+$').hasMatch(t) || t.contains(':')) return false;
+    return RegExp(r'^[A-Za-z0-9]([A-Za-z0-9\-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9\-]*[A-Za-z0-9])?)+$').hasMatch(t);
+  }
+
+  /// TLS over ws / xhttp / grpc / httpupgrade (also V2RAY with one of those networks): Host header and SNI are normally the same name.
+  bool get usesHostSni => isTls && (type == wsT || type == xhttpT || type == grpcT || type == upgradeT ||
+      (type == v2T && (net == 'ws' || net == 'grpc' || net == 'httpupgrade' || net == 'xhttp')));
+
+  /// When only one of Host / SNI holds a domain, the other one is filled with it.
+  void autoFillHostSni() {
+    if (!usesHostSni) return;
+    if (host.trim().isEmpty && isDomain(sni)) host = sni.trim();
+    else if (sni.trim().isEmpty && isDomain(host)) sni = host.trim();
+  }
   bool get isDns => type == dnsT;
   bool get isDns2 => type == dns2T;
   bool get isDnsLike => isDns || isDns2;
@@ -44,6 +65,10 @@ class Profile {
   /// Short tag shown on the card: ws, xhttp, dns, dnskey, dns2, dns2key, socks5.
   String get typeTag => switch (type) {
         xhttpT => 'xhttp',
+        grpcT => 'grpc',
+        upgradeT => 'httpupgrade',
+        v2T => 'V2RAY',
+        vayT => 'vdns',
         socks5T => 'socks5',
         dnsT => dnsType == 'dnskey' ? 'dnskey' : 'dns',
         dns2T => dnsType == 'dnskey' ? 'dns2key' : 'dns2',
@@ -135,10 +160,10 @@ class Profile {
         if (r == null) throw e('Resolver must be host:port (e.g. 8.8.8.8:53 or ipvps:53)');
         resolver = '${r[0].contains(':') ? '[${r[0]}]' : r[0]}:${r[1]}';
       }
-    } else { resolver = ''; }
+    } else if (type != vayT) { resolver = ''; }
     if (address.trim().isEmpty) throw e('Address is empty');
     if (port < 1 || port > 65535) throw e('Port must be 1-65535');
-    if (![wsT, xhttpT, dnsT, dns2T, socks5T].contains(type)) throw e('Type must be ws, xhttp, dns, dns2 or socks5');
+    if (![wsT, xhttpT, dnsT, dns2T, socks5T, grpcT, upgradeT, vayT, v2T].contains(type)) throw e('Unknown transport type');
     if (isSocks5) {
       if (security != secNone) throw e('SOCKS5 transport requires security None');
       if (utf8.encode(socksUser).length > 255 || utf8.encode(socksPass).length > 255) throw e('SOCKS5 username / password is too long (max 255 bytes each)');
@@ -168,7 +193,7 @@ class Profile {
 
   /// All fields, exactly the keys the Swift `Profile` decodes.
   Map<String, dynamic> toNative() => {
-        'secret': secret, 'address': address, 'port': port, 'type': type, 'security': security, 'path': path, 'host': host,
+        'proto': proto, 'net': net, 'secret': secret, 'address': address, 'port': port, 'type': type, 'security': security, 'path': path, 'host': host,
         'sni': sni, 'insecure': insecure, 'hostcdn': hostcdn, 'proxy': proxy, 'payload': payload, 'resolver': resolver,
         'dnsType': dnsType, 'name': name, 'lock': lock, 'exp': exp, 'notice': notice, 'bind': bind,
       };
@@ -181,7 +206,7 @@ class Profile {
     sb..write(':$port')..write('?type=$type')..write('&security=$security');
     if (!isSocks5) sb.write('&path=${_enc(path, '', true)}');
     if (isDnsLike) sb.write('&dns_type=${_enc(dnsType, '', true)}');
-    if (isDns && resolver.isNotEmpty) sb.write('&resolver=${_enc(resolver, '', true)}');
+    if ((isDns || type == vayT) && resolver.isNotEmpty) sb.write('&resolver=${_enc(resolver, '', true)}');
     if (host.isNotEmpty && !isSocks5) sb.write('&host=${_enc(host, '', true)}');
     if (sni.isNotEmpty) sb.write('&sni=${_enc(sni, '', true)}');
     if (hostcdn.isNotEmpty) sb.write('&hostcdn=${_enc(hostcdn, '', true)}');
@@ -189,6 +214,8 @@ class Profile {
       if (proxy.isNotEmpty) sb.write('&proxy=${_enc(proxy, '', true)}');
       if (payload.isNotEmpty) sb.write('&payload=${_enc(payload, '', true)}');
     }
+    if (type == v2T) sb.write('&proto=$proto&net=$net');
+    if (type == vayT && pubkey.isNotEmpty) sb.write('&pubkey=${_enc(pubkey, '', true)}');
     if (insecure) sb.write('&insecure=1');
     if (lock) sb.write('&lock=1');
     if (exp > 0) sb.write('&exp=$exp');
@@ -238,6 +265,7 @@ class Profile {
 
   static Profile parse(String link) {
     var s = link.trim();
+    if (V2Link.isV2(s)) s = V2Link.toAjk(s);                      // vless:// / vmess:// -> internal ajk:// link
     if (s.length < 7 || s.substring(0, 6).toLowerCase() != 'ajk://') throw const FormatException('Not an ajk:// link');
     s = s.substring(6);
     var frag = '';
@@ -283,6 +311,8 @@ class Profile {
     final sec = map['security'] ?? 'none';
     p.security = sec;
     p.type = map['type'] ?? wsT;
+    if (p.type == 'vdns') p.type = vayT;
+    p.proto = map['proto'] ?? 'vless'; p.net = map['net'] ?? 'tcp'; p.pubkey = map['pubkey'] ?? '';
     if (portStr.isEmpty) {
       p.port = p.isDnsLike ? 53 : p.isSocks5 ? 1080 : sec == 'tls' ? 443 : 80;
     } else {
@@ -308,6 +338,7 @@ class Profile {
     p.bind = (map['uuid'] ?? '').trim().toUpperCase();
     final nm = _dec(frag, false);
     p.name = nm.isEmpty ? 'AJK' : nm;
+    p.autoFillHostSni();
     p.validate();
     return p;
   }

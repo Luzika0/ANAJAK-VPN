@@ -16,17 +16,39 @@ class EditServerSheet extends StatefulWidget {
 }
 
 class _EditServerState extends State<EditServerSheet> {
-  static const types = [Profile.wsT, Profile.xhttpT, Profile.dnsT, Profile.dns2T, Profile.socks5T];
-  static const typeLabels = ['WebSocket', 'XHTTP', 'AJKDNS', 'AJKDNS2', 'SOCKS5'];
+  static const types = [Profile.wsT, Profile.xhttpT, Profile.dnsT, Profile.dns2T, Profile.socks5T, Profile.grpcT, Profile.upgradeT, Profile.vayT, Profile.v2T];
+  static const families = [[0, 1, 5, 6], [2, 3, 7], [4], [8]];
+  static const netLabels = [['WS', 'XHTTP', 'gRPC', 'HTTPUPGRADE'], ['DNS', 'DNS2', 'VDNS']];
+  static const v2Protos = ['vless', 'vmess'], v2Nets = ['tcp', 'ws', 'grpc', 'httpupgrade', 'xhttp'];
+  int proto = 0, v2net = 0;
+  final pubkey = TextEditingController();
+  int get family => families.indexWhere((f) => f.contains(type));
   final name = TextEditingController(), address = TextEditingController(), port = TextEditingController(), secret = TextEditingController(),
       path = TextEditingController(), host = TextEditingController(), sni = TextEditingController(), resolver = TextEditingController(),
       proxy = TextEditingController(), payload = TextEditingController();
   int type = 0, sec = 0, dnsRec = 0;
   bool insecure = false, proxyOn = false, customDns = false;
-  bool _autoProxy = true, _autoPayload = true;
+  bool _autoProxy = true, _autoPayload = true, _autoHost = true, _autoSni = true;
+
+  /// TLS + ws / xhttp / grpc / httpupgrade: a domain typed in Host or SNI is copied to the other empty (or auto-filled) field.
+  bool get _hostSniActive => sec == 1 && !isDnsLike && !isSocks && (type != 8 || v2net != 0);
+  void _hostEdited(String v) {
+    _autoHost = false;
+    if (_hostSniActive && Profile.isDomain(v) && (sni.text.trim().isEmpty || _autoSni)) { sni.text = v.trim(); _autoSni = true; }
+  }
+  void _sniEdited(String v) {
+    _autoSni = false;
+    if (_hostSniActive && Profile.isDomain(v) && (host.text.trim().isEmpty || _autoHost)) { host.text = v.trim(); _autoHost = true; }
+  }
+  void _fillHostSni() {
+    if (!_hostSniActive) return;
+    if (host.text.trim().isEmpty && Profile.isDomain(sni.text)) { host.text = sni.text.trim(); _autoHost = true; }
+    else if (sni.text.trim().isEmpty && Profile.isDomain(host.text)) { sni.text = host.text.trim(); _autoSni = true; }
+  }
+  void _initHostSniAuto() { _autoHost = host.text.trim().isEmpty || host.text.trim() == sni.text.trim(); _autoSni = sni.text.trim().isEmpty || sni.text.trim() == host.text.trim(); }
   String? err;
 
-  bool get isDnsLike => type == 2 || type == 3;
+  bool get isDnsLike => type == 2 || type == 3 || type == 7;
   bool get isSocks => type == 4;
 
   @override
@@ -36,11 +58,13 @@ class _EditServerState extends State<EditServerSheet> {
     if (e != null) {
       final p = e.profile;
       name.text = p.name; address.text = p.address; port.text = '${p.port}'; secret.text = p.secret; path.text = p.path; host.text = p.host;
-      sni.text = p.sni; resolver.text = p.resolver; type = types.indexOf(p.type).clamp(0, 4); sec = p.isTls ? 1 : 0;
+      pubkey.text = p.pubkey; proto = v2Protos.indexOf(p.proto).clamp(0, 1); v2net = v2Nets.indexOf(p.net).clamp(0, 4);
+      sni.text = p.sni; resolver.text = p.resolver; type = types.indexOf(p.type).clamp(0, 8); sec = p.isTls ? 1 : 0;
       dnsRec = p.dnsType == 'dnskey' ? 1 : 0; insecure = p.insecure; customDns = p.resolver.isNotEmpty;
       proxyOn = p.hasProxy; proxy.text = p.proxy; payload.text = p.payload;
       _autoProxy = !p.hasProxy || p.proxy == Profile.autoProxy(p.address);
       _autoPayload = !p.hasProxy || p.payload == Profile.autoPayload(p.address);
+      _initHostSniAuto();
     } else { path.text = '/ajk'; port.text = '80'; }
   }
 
@@ -64,11 +88,13 @@ class _EditServerState extends State<EditServerSheet> {
       final p = await Profile.parseAsync((d?.text ?? '').trim());
       setState(() {
         name.text = p.name; address.text = p.address; port.text = '${p.port}'; secret.text = p.secret; path.text = p.path; host.text = p.host;
-        sni.text = p.sni; resolver.text = p.resolver; type = types.indexOf(p.type).clamp(0, 4); sec = p.isTls ? 1 : 0;
+        sni.text = p.sni; resolver.text = p.resolver; type = types.indexOf(p.type).clamp(0, 8); sec = p.isTls ? 1 : 0;
         dnsRec = p.dnsType == 'dnskey' ? 1 : 0; insecure = p.insecure; customDns = p.resolver.isNotEmpty;
+        pubkey.text = p.pubkey; proto = v2Protos.indexOf(p.proto).clamp(0, 1); v2net = v2Nets.indexOf(p.net).clamp(0, 4);
         proxyOn = p.hasProxy; proxy.text = p.proxy; payload.text = p.payload; err = null;
         _autoProxy = !p.hasProxy || p.proxy == Profile.autoProxy(p.address);
         _autoPayload = !p.hasProxy || p.payload == Profile.autoPayload(p.address);
+        _initHostSniAuto();
       });
     } catch (e) { setState(() => err = 'No valid ajk:// link in the clipboard'); }
   }
@@ -78,11 +104,15 @@ class _EditServerState extends State<EditServerSheet> {
     p.name = name.text.trim(); p.address = address.text.trim(); p.port = int.tryParse(port.text.trim()) ?? 0;
     p.secret = secret.text; p.type = types[type]; p.security = (isDnsLike || isSocks) ? 'none' : (sec == 1 ? 'tls' : 'none');
     p.path = path.text.trim().isEmpty ? '/ajk' : path.text.trim(); p.host = host.text.trim(); p.sni = sni.text.trim();
-    p.dnsType = dnsRec == 1 ? 'dnskey' : 'txt'; p.resolver = (type == 2 && customDns) ? resolver.text.trim() : '';
+    p.proto = v2Protos[proto]; p.net = v2Nets[v2net]; p.pubkey = type == 7 ? pubkey.text.trim() : '';
+    p.dnsType = dnsRec == 1 ? 'dnskey' : 'txt'; p.resolver = ((type == 2 || type == 7) && customDns) ? resolver.text.trim() : '';
     p.insecure = p.isTls && insecure;
     if (proxyOn && p.proxyAllowed) { p.proxy = proxy.text.trim(); p.payload = payload.text; }
     final old = widget.entry?.profile;
     if (old != null) { p.hostcdn = old.hostcdn; p.exp = old.exp; p.bind = old.bind; p.lock = old.lock; }
+    p.autoFillHostSni();
+    if (host.text.trim() != p.host) host.text = p.host;
+    if (sni.text.trim() != p.sni) sni.text = p.sni;
     try { p.validate(); setState(() => err = null); return p; }
     catch (e) { setState(() => err = e is FormatException ? e.message : '$e'); return null; }
   }
@@ -104,26 +134,36 @@ class _EditServerState extends State<EditServerSheet> {
       Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Expanded(child: Padding(padding: const EdgeInsets.only(top: 10), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Padding(padding: const EdgeInsets.only(bottom: 4), child: Text('Transport', style: TextStyle(color: p.mut, fontSize: 12))),
-          SelectField(items: typeLabels, sel: type, onChanged: _typeChanged),
+          SelectField(items: const ['AJK', 'DNS', 'SOCKS5', 'V2RAY'], sel: family, onChanged: (i) => _typeChanged(families[i][0])),
         ]))),
+        if (family < 2) ...[const SizedBox(width: 10), Expanded(child: Padding(padding: const EdgeInsets.only(top: 10), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Padding(padding: const EdgeInsets.only(bottom: 4), child: Text('Network', style: TextStyle(color: p.mut, fontSize: 12))),
+          SelectField(items: netLabels[family], sel: families[family].indexOf(type), onChanged: (i) => _typeChanged(families[family][i])),
+        ])))],
         if (!isDnsLike && !isSocks) ...[const SizedBox(width: 10), Expanded(child: Padding(padding: const EdgeInsets.only(top: 10), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Padding(padding: const EdgeInsets.only(bottom: 4), child: Text('Security', style: TextStyle(color: p.mut, fontSize: 12))),
           SelectField(items: const ['None', 'TLS'], sel: sec, onChanged: (i) => setState(() {
-            sec = i; if (i == 1) { proxyOn = false; if (port.text == '80') port.text = '443'; } else if (port.text == '443') { port.text = '80'; }
+            sec = i; if (i == 1) { proxyOn = false; if (port.text == '80') port.text = '443'; _fillHostSni(); } else if (port.text == '443') { port.text = '80'; }
           })),
         ])))],
       ]),
+      if (type == 8) Padding(padding: const EdgeInsets.only(top: 10), child: Row(children: [
+        Expanded(child: SelectField(items: const ['VLESS', 'VMESS'], sel: proto, onChanged: (i) => setState(() => proto = i))),
+        const SizedBox(width: 10),
+        Expanded(child: SelectField(items: const ['TCP', 'WS', 'gRPC', 'HTTPUPGRADE', 'XHTTP'], sel: v2net, onChanged: (i) => setState(() => v2net = i))),
+      ])),
+      if (type == 7) Field('Server public key', pubkey, hint: '64 hex characters'),
       if (isDnsLike) Padding(padding: const EdgeInsets.only(top: 10), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Padding(padding: const EdgeInsets.only(bottom: 4), child: Text('DNS record', style: TextStyle(color: p.mut, fontSize: 12))),
         SelectField(items: const ['TXT', 'DNSKEY'], sel: dnsRec, onChanged: (i) => setState(() => dnsRec = i)),
       ])),
-      if (type == 2) Padding(padding: const EdgeInsets.only(top: 4), child: Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
+      if (type == 2 || type == 7) Padding(padding: const EdgeInsets.only(top: 4), child: Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
         Expanded(child: Field('Custom DNS resolver (host:port)', resolver, hint: '8.8.8.8:53')),
         Padding(padding: const EdgeInsets.only(left: 12, bottom: 6), child: AjkSwitch(value: customDns, onChanged: (v) => setState(() => customDns = v))),
       ])),
       if (!isDnsLike && !isSocks) Field('Path', path, hint: '/ajk'),
-      if (!isSocks) Field(hostLabel, host, hint: isDnsLike ? '' : 'CDN / fronting'),
-      if (tls) Field('TLS server name (SNI)', sni, hint: 'TLS server name'),
+      if (!isSocks) Field(hostLabel, host, hint: isDnsLike ? '' : 'CDN / fronting', onChanged: _hostEdited),
+      if (tls) Field('TLS server name (SNI)', sni, hint: 'TLS server name', onChanged: _sniEdited),
       if (isWs && sec == 0) RowCard(margin: const EdgeInsets.only(top: 14), child: Row(children: [
         Expanded(child: Text('Proxy', style: TextStyle(color: p.tx, fontSize: 14))),
         AjkSwitch(value: proxyOn, onChanged: (v) => setState(() { proxyOn = v; if (v) { _autoProxy = true; _autoPayload = true; _syncAuto(); } })),
@@ -339,7 +379,7 @@ class _SubState extends State<SubscriptionSheet> {
     final p = c.pal;
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       sheetTitle(c, 'Import subscription URL'),
-      Text('Your own server returns the ajk:// links (one per line). Updates automatically every hour.', style: TextStyle(color: p.mut, fontSize: 12.5)),
+      Text('An https:// URL on your own server that returns the links (one per line: ajk://, vless:// or vmess://). Updates automatically every hour.', style: TextStyle(color: p.mut, fontSize: 12.5)),
       Field('Subscription URL', url, hint: 'https://example.com/sub.php?token=…&hwid={hwid}', type: TextInputType.url),
       Field('Name (optional)', name, hint: 'My Provider'),
       if (ssl || insecure) ToggleRow('Allow self-signed certificate', 'The first certificate is pinned', insecure, (v) => setState(() => insecure = v)),

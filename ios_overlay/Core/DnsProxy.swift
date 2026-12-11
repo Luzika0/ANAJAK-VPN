@@ -11,12 +11,41 @@ final class DnsProxy {
     private static let minTtl: Int64 = 20, maxTtl: Int64 = 1800
     private static let negMin: Int64 = 10, negMax: Int64 = 60
     private static let staleMs: Int64 = 10 * 60 * 1000
+    // ---- tunnel health (a DNS tunnel that died silently used to stall every lookup until the OS gave up)
+    private static let hedgeMs: Int64 = 800          // slow answer: ask the other resolver (DNS 2) too
+    private static let retryMs: Int64 = 1200         // still nothing: send the same question again once
+    private static let suspectMs: Int64 = 1200       // nothing came back at all for this long: probe the tunnel
+    private static let probeFailMs: Int64 = 1000     // probe unanswered for this long: tunnel is dead, rebuild it
+    private static let keepaliveMs: Int64 = 25000    // idle tunnel: tiny query so NAT / CDN / server never time it out
+    private static let maxTries = 3
 
     private unowned let st: NetStack
     private let l = NSLock()
     private var chans = [UInt32: Chan]()
     private var stopped = false
     var cacheOn = true
+
+    /// One question travelling through a tunnel. `done` is shared by the hedged copy so only the first answer is delivered.
+    fileprivate final class DoneFlag {
+        private let lk = NSLock()
+        private var v = false
+        func claim() -> Bool { lk.lock(); defer { lk.unlock() }; if v { return false }; v = true; return true }
+        var isDone: Bool { lk.lock(); defer { lk.unlock() }; return v }
+    }
+    fileprivate final class Pending {
+        let ip: UInt32, port: Int, from: UInt32, at: Int64
+        var sentAt: Int64
+        var tries = 0
+        var retried = false, hedged = false
+        let probe: Bool
+        let qk: String?
+        let q: [UInt8]
+        let done: DoneFlag
+        init(ip: UInt32, port: Int, from: UInt32, at: Int64, qk: String?, q: [UInt8], probe: Bool, done: DoneFlag) {
+            self.ip = ip; self.port = port; self.from = from; self.at = at; sentAt = at
+            self.qk = qk; self.q = q; self.probe = probe; self.done = done
+        }
+    }
 
     private struct CacheEntry { let resp: [UInt8]; let at: Int64; let expire: Int64; let staleUntil: Int64; let extS: Int64 }
     private struct Waiter { let ip: UInt32; let port: Int; let dIp: UInt32; let id0: UInt8; let id1: UInt8; let rd: UInt8 }
@@ -87,6 +116,39 @@ final class DnsProxy {
         var c = q
         c[0] = UInt8.random(in: 0...255); c[1] = UInt8.random(in: 0...255)
         chan(dIp).query(0, 0, c, qk)
+    }
+
+    fileprivate var isStopped: Bool { l.lock(); defer { l.unlock() }; return stopped }
+
+    fileprivate func forget(_ keys: [String]) {
+        if keys.isEmpty { return }
+        l.lock()
+        for k in keys { flights.removeValue(forKey: k); refreshing.removeValue(forKey: k) }
+        l.unlock()
+    }
+
+    /// Called every 250 ms by the stack: retries, hedging, dead-tunnel detection, keepalive.
+    func tick(_ t: Int64) {
+        l.lock(); let st = stopped; let all = Array(chans.values); l.unlock()
+        if st { return }
+        for c in all {
+            for p in c.collectHedge(t) {
+                var alt: Chan? = nil
+                for o in all where o !== c && o.isUp() { alt = o; break }
+                if let a = alt, a.submitHedge(p) { p.hedged = true }
+            }
+            c.tick(t)
+        }
+    }
+
+    /// The phone changed network (Wi-Fi <-> mobile): every DNS tunnel is dead, rebuild them now.
+    func resetAll() {
+        l.lock()
+        if stopped { l.unlock(); return }
+        refreshing.removeAll(); flights.removeAll()
+        let all = Array(chans.values)
+        l.unlock()
+        for c in all { c.rebuild(keepQueries: false) }
     }
 
     func shutdown() {
@@ -229,17 +291,19 @@ final class DnsProxy {
     }
 
     // ------------------------------------------------------------------ one UDP association per resolver
-    private final class Chan {
+    fileprivate final class Chan {
         private unowned let o: DnsProxy
         private let dIp: UInt32
         private let l = NSLock()
         private var tunnel: UdpTunnel?
         private var opening = false
+        private var lastRx: Int64, lastTx: Int64
         private var queued = [[UInt8]]()
-        private struct Pending { let ip: UInt32; let port: Int; let at: Int64; let qk: String? }
         private var pending = [String: Pending]()
 
-        init(_ o: DnsProxy, _ d: UInt32) { self.o = o; dIp = d }
+        init(_ o: DnsProxy, _ d: UInt32) { self.o = o; dIp = d; let n = nowMs(); lastRx = n; lastTx = n }
+
+        func isUp() -> Bool { l.lock(); defer { l.unlock() }; return tunnel != nil }
 
         func warm() {
             l.lock()
@@ -250,22 +314,148 @@ final class DnsProxy {
         }
 
         func query(_ cIp: UInt32, _ cPort: Int, _ q: [UInt8], _ qk: String?) {
+            submit(Pending(ip: cIp, port: cPort, from: dIp, at: nowMs(), qk: qk, q: q, probe: false, done: DoneFlag()))
+        }
+
+        /// The same question already asked on another resolver's tunnel: ask here too, first answer wins.
+        fileprivate func submitHedge(_ x: Pending) -> Bool {
+            let p = Pending(ip: x.ip, port: x.port, from: x.from, at: x.at, qk: x.qk, q: x.q, probe: false, done: x.done)
+            p.hedged = true
+            l.lock(); let dup = pending[DnsProxy.keyOf(p.q)] != nil; l.unlock()
+            if dup { return false }
+            submit(p)
+            return true
+        }
+
+        /// Drops expired entries; the caller holds `l` and passes the returned keys to `o.forget` after unlocking.
+        private func prune(_ t: Int64) -> [String] {
+            var drop = [String]()
+            for (k, p) in pending where t - p.at > DnsProxy.pendingMs { drop.append(k) }
+            var keys = [String]()
+            for k in drop {
+                if let p = pending.removeValue(forKey: k), let qk = p.qk, p.ip != 0, !p.done.isDone { keys.append(qk) }
+            }
+            return keys
+        }
+
+        private func submit(_ p: Pending) {
             let t = nowMs()
             l.lock()
-            pending = pending.filter { t - $0.value.at <= DnsProxy.pendingMs }
-            pending[DnsProxy.keyOf(q)] = Pending(ip: cIp, port: cPort, at: t, qk: qk)
+            let gone = prune(t)
+            p.sentAt = t; p.tries += 1
+            pending[DnsProxy.keyOf(p.q)] = p
             guard let tun = tunnel else {
-                queued.append(q)
+                queued.append(p.q)
                 let start = !opening
                 if start { opening = true }
                 l.unlock()
+                o.forget(gone)
                 if start { Task.detached { [self] in await openAndRead() } }
                 return
             }
+            lastTx = t
+            l.unlock()
+            o.forget(gone)
+            Task.detached { [self] in
+                do { try await tun.send(p.q) } catch { dropped(tun) }
+            }
+        }
+
+        /// Pending queries older than hedgeMs that have a client waiting and were not asked elsewhere yet.
+        fileprivate func collectHedge(_ t: Int64) -> [Pending] {
+            l.lock(); defer { l.unlock() }
+            return pending.values.filter { !$0.probe && $0.ip != 0 && !$0.hedged && !$0.done.isDone && t - $0.sentAt >= DnsProxy.hedgeMs }
+        }
+
+        private static func probeQuery() -> [UInt8] {
+            var q: [UInt8] = [0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1]      // ". IN NS"
+            q[0] = UInt8.random(in: 0...255); q[1] = UInt8.random(in: 0...255)
+            return q
+        }
+
+        func tick(_ t: Int64) {
+            var resend = [Pending]()
+            var needProbe = false
+            var dead = false
+            var reopen = false
+            l.lock()
+            let gone = prune(t)
+            if tunnel == nil {
+                if !opening && !pending.isEmpty {                 // opening failed earlier, queries still wanted
+                    queued.removeAll()
+                    for p in pending.values { queued.append(p.q); p.sentAt = t }
+                    opening = true; reopen = true
+                }
+                l.unlock()
+                o.forget(gone)
+                if reopen { Task.detached { [self] in await openAndRead() } }
+                return
+            }
+            var probe: Pending? = nil
+            var suspect = false
+            for p in pending.values {
+                if p.probe { probe = p; continue }
+                if lastRx < p.sentAt && t - p.sentAt >= DnsProxy.suspectMs { suspect = true }
+                if !p.retried && !p.done.isDone && t - p.sentAt >= DnsProxy.retryMs { resend.append(p) }
+            }
+            if let pr = probe {
+                if lastRx < pr.sentAt && t - pr.sentAt >= DnsProxy.probeFailMs { dead = true }
+            } else if suspect || (pending.isEmpty && t - Swift.max(lastRx, lastTx) >= DnsProxy.keepaliveMs) {
+                needProbe = true
+            }
+            l.unlock()
+            o.forget(gone)
+            if dead { rebuild(keepQueries: true); return }
+            if needProbe {
+                submit(Pending(ip: 0, port: 0, from: dIp, at: t, qk: nil, q: Chan.probeQuery(), probe: true, done: DoneFlag()))
+            }
+            for p in resend { p.retried = true; resubmit(p) }
+        }
+
+        private func resubmit(_ p: Pending) {
+            let t = nowMs()
+            l.lock()
+            guard let tun = tunnel else { l.unlock(); return }
+            p.sentAt = t; p.tries += 1; lastTx = t
             l.unlock()
             Task.detached { [self] in
-                do { try await tun.send(q) } catch { reset(tun) }
+                do { try await tun.send(p.q) } catch { dropped(tun) }
             }
+        }
+
+        /// Throws the current tunnel away and opens a new one; queries that are still wanted are sent again on it.
+        func rebuild(keepQueries: Bool) {
+            if o.isStopped { return }
+            let t = nowMs()
+            var start = false
+            var forgetKeys = [String]()
+            l.lock()
+            let old = tunnel
+            tunnel = nil
+            queued.removeAll()
+            var drop = [String]()
+            for (k, p) in pending {
+                if !keepQueries || p.probe || p.tries >= DnsProxy.maxTries || t - p.at > DnsProxy.pendingMs {
+                    drop.append(k)
+                    if let qk = p.qk, p.ip != 0 { forgetKeys.append(qk) }
+                    continue
+                }
+                p.sentAt = t; p.retried = false
+                queued.append(p.q)
+            }
+            for k in drop { pending.removeValue(forKey: k) }
+            lastRx = t; lastTx = t
+            if !opening && (!queued.isEmpty || !keepQueries) { opening = true; start = true }
+            l.unlock()
+            o.forget(forgetKeys)
+            old?.close()
+            if start { Task.detached { [self] in await openAndRead() } }
+        }
+
+        /// Writing to / reading from the current tunnel failed.
+        private func dropped(_ t: UdpTunnel) {
+            l.lock(); let cur = tunnel === t; l.unlock()
+            if cur { rebuild(keepQueries: true) } else { t.close() }
         }
 
         private func openAndRead() async {
@@ -273,22 +463,32 @@ final class DnsProxy {
             do { t = try await o.st.upstream.openUdp(host: ipString(dIp), port: 53) }
             catch {
                 l.lock(); opening = false; queued.removeAll(); l.unlock()
-                failFlights()
+                return                                            // tick() tries again while queries are still wanted
+            }
+            if o.isStopped {
+                l.lock(); opening = false; l.unlock()
+                t.close()
                 return
             }
-            l.lock(); tunnel = t; opening = false; let q = queued; queued.removeAll(); l.unlock()
+            l.lock()
+            tunnel = t; opening = false
+            let n = nowMs(); lastRx = n; lastTx = n
+            let q = queued; queued.removeAll()
+            l.unlock()
             do {
                 for d in q { try await t.send(d) }
                 while let d = try await t.recv() { deliver(d) }
             } catch {}
-            reset(t)
+            l.lock(); let cur = tunnel === t; l.unlock()
+            if cur && !o.isStopped { rebuild(keepQueries: true) } else { t.close() }
         }
 
         private func deliver(_ dd: [UInt8]) {
             var d = dd
             if d.count < 12 { return }
-            l.lock(); let p = pending.removeValue(forKey: DnsProxy.keyOf(d)); l.unlock()
+            l.lock(); lastRx = nowMs(); let p = pending.removeValue(forKey: DnsProxy.keyOf(d)); l.unlock()
             guard let p = p else { return }
+            if !p.done.claim() { return }                         // the other resolver answered first
             let t = nowMs()
             var cut = false
             if d.count > DnsProxy.maxReply {
@@ -315,23 +515,9 @@ final class DnsProxy {
                     }
                 }
             }
-            if p.ip == 0 { return }                             // background refresh: nobody is waiting
+            if p.ip == 0 { return }                             // background refresh / probe: nobody is waiting
             o.st.addDown(d.count)
-            o.st.sendUdp(from: dIp, 53, to: p.ip, p.port, d)
-        }
-
-        private func reset(_ t: UdpTunnel) {
-            l.lock(); if tunnel === t { tunnel = nil }; l.unlock()
-            t.close()
-            failFlights()
-        }
-
-        /// Nothing will answer the outstanding queries: release coalesced waiters so apps can retry cleanly.
-        private func failFlights() {
-            l.lock(); let keys = pending.values.compactMap { $0.qk }; pending.removeAll(); l.unlock()
-            o.l.lock()
-            for k in keys { o.flights.removeValue(forKey: k); o.refreshing.removeValue(forKey: k) }
-            o.l.unlock()
+            o.st.sendUdp(from: p.from, 53, to: p.ip, p.port, d)
         }
 
         func closeNow() {

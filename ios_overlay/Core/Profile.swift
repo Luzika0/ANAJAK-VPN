@@ -5,6 +5,8 @@ struct Profile: Codable {
     static let ws = "ws", xhttp = "xhttp", dns = "dns", dns2 = "dns2", socks5 = "socks5"
 
     var secret = ""
+    var proto = "vless"
+    var net = "tcp"
     var address = ""
     var port = 80
     var type = "ws"
@@ -34,7 +36,8 @@ struct Profile: Codable {
     var socksUser: String { if let i = secret.firstIndex(of: ":") { return String(secret[..<i]) }; return secret }
     var socksPass: String { if let i = secret.firstIndex(of: ":") { return String(secret[secret.index(after: i)...]) }; return "" }
 
-    var hostHeader: String { host.isEmpty ? address : host }
+    /// Host header / :authority. No host in the link but TLS with an SNI: the SNI is used as the host (same as Android).
+    var hostHeader: String { !host.isEmpty ? host : (isTls && !sni.isEmpty ? sni : address) }
     var serverName: String { !sni.isEmpty ? sni : (!host.isEmpty ? host : address) }
 
     static func splitHostPort(_ value: String, defPort: Int) -> (String, Int)? {

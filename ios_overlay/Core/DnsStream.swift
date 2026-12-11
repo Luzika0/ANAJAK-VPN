@@ -8,19 +8,19 @@ import Network
 /// Reliable engine: cumulative ACK + SACK ranges, RACK loss detection, tail-loss probes, RTO as last resort,
 /// per chunk RTT samples, loss-rate based window, poll pipe sized from measured rate x RTT.
 final class DnsStream: AjkStream {
-    private static let WINDOW = 1024
-    private static let CWND0 = 48.0
+    private static let WINDOW = 512
+    private static let CWND0 = 24.0
     private static let CWND_MIN = 16.0
-    private static let BURST = 48
-    private static let PIPE = 1536.0
-    private static let PIPE0 = 24.0
+    private static let BURST = 32
+    private static let PIPE = 1024.0
+    private static let PIPE0 = 16.0
     private static let EDNS_SIZE = 1232
-    private static let MAX_RETRIES = 24
+    private static let MAX_RETRIES = 40
     private static let LATE_MAX = 4096
     private static let SACK_BLOCKS = 40
-    private static let RTO0 = 0.30, RTO_MIN = 0.10, RTO_MAX = 1.5
+    private static let RTO0 = 0.50, RTO_MIN = 0.20, RTO_MAX = 2.0     // recursive-resolver paths jitter: tight timers caused spurious resends
     private static let POLL = 0.05, HOLD = 0.25, STALE = 300.0
-    private static let LOSS_CUT = 0.04, CA_GAIN = 0.25
+    private static let LOSS_CUT = 0.03, CA_GAIN = 0.25
     private static let MASK = 0xffffffff
 
     private static let FLAG_DATA = 0x01, FLAG_ACK = 0x02, FLAG_FIN = 0x04, FLAG_SACK = 0x08
@@ -80,7 +80,7 @@ final class DnsStream: AjkStream {
     private var pollRtt = -1.0, pollMin = -1.0, pollMinAt = 0.0
     private var pipe = DnsStream.PIPE0, pipePeak = 0.0, peakT = 0.0, winT0 = 0.0, ratePrev = 0.0
     private var winCnt = 0
-    private var lastDataRx = 0.0, lastPoll = 0.0
+    private var lastDataRx = 0.0, lastPoll = 0.0, lastAct = 0.0      // lastAct: last real data either way (idle poll back-off)
     private var outbox = [Out]()
     private var eof = false, dead = false, closed = false, finSent = false
     private var err: Error?
@@ -102,12 +102,12 @@ final class DnsStream: AjkStream {
         var addr = p.dnsHost.trimmingCharacters(in: .whitespaces)
         if addr.hasPrefix("[") && addr.hasSuffix("]") { addr = String(addr.dropFirst().dropLast()) }
         guard !addr.isEmpty, let port = NWEndpoint.Port(rawValue: UInt16(truncatingIfNeeded: p.dnsPort)) else {
-            throw AjkError("bad DNS resolver address: \(addr)")
+            throw AjkError("bad DNS resolver address")
         }
         sid = (0..<4).map { _ in UInt8.random(in: 0...255) }
         udp = NWConnection(host: NWEndpoint.Host(addr), port: port, using: .udp)
         let t = now()
-        lastRx = t; lastAck = t; epStart = t
+        lastRx = t; lastAck = t; epStart = t; lastAct = t
         udp.stateUpdateHandler = { [weak self] st in
             if case .failed(let e) = st { self?.fail(AjkError("DNS socket failed: \(e)")) }
         }
@@ -297,7 +297,7 @@ final class DnsStream: AjkStream {
     private func drainRx(_ n: Int) -> [UInt8] {
         let out = Array(rx[rxHead..<rxHead + n])
         rxHead += n
-        if rxHead >= rx.count { rx.removeAll(keepingCapacity: true); rxHead = 0 }
+        if rxHead >= rx.count { rx.removeAll(keepingCapacity: rx.capacity <= 65536); rxHead = 0 }
         else if rxHead > 65536 && rxHead * 2 > rx.count { rx.removeFirst(rxHead); rxHead = 0 }
         return out
     }
@@ -312,7 +312,7 @@ final class DnsStream: AjkStream {
         if !sack.isEmpty { sackPeer = true }
         if p.ack != 0 || !sack.isEmpty { _ = onAck(p.ack, sack, t) }
         if (p.flags & DnsStream.FLAG_DATA) != 0 {
-            lastDataRx = t
+            lastDataRx = t; lastAct = t
             if p.seq == rxNext {
                 appendRx(p.data)
                 rxNext = (rxNext + 1) & DnsStream.MASK
@@ -437,7 +437,7 @@ final class DnsStream: AjkStream {
             while rates.count > 6 { rates.removeFirst() }
         }
         let base = Swift.max(minRtt, 0.0)
-        if tot >= 20 && Double(epLost) / Double(tot) > DnsStream.LOSS_CUT {
+        if tot >= 12 && Double(epLost) / Double(tot) > DnsStream.LOSS_CUT {
             let rate = Double(epLost) / Double(tot)
             cwnd = Swift.max(DnsStream.CWND_MIN, cwnd * (1.0 - Swift.min(0.5, rate)))
             ssthresh = cwnd
@@ -450,7 +450,7 @@ final class DnsStream: AjkStream {
         epStart = t; epAcked = 0; epLost = 0
     }
 
-    private func pto() -> Double { srtt < 0 ? 0.2 : Swift.max(0.02, 2 * srtt + 0.008) }
+    private func pto() -> Double { srtt < 0 ? 0.35 : Swift.max(0.06, 2 * srtt + 4 * rttvar + 0.03) }
 
     private func probe(_ t: Double) {
         var inf = [(Int, Rec)]()
@@ -508,7 +508,11 @@ final class DnsStream: AjkStream {
             guard let r = pending[s], r.state == DnsStream.S_LOST else { rtq.pollFirst(); continue }
             if Double(inflight) >= cwnd && inflight > 0 { break }
             rtq.pollFirst()
-            if r.tries >= DnsStream.MAX_RETRIES { failLocked("AJKDNS retransmit limit reached"); return out }
+            if r.tries >= DnsStream.MAX_RETRIES {
+                // only fatal when the peer has really gone quiet; while it still answers (rate-limited resolver, weak signal) keep repairing
+                if t - lastRx > 20.0 { failLocked("AJKDNS retransmit limit reached"); return out }
+                r.tries = DnsStream.MAX_RETRIES - 10
+            }
             if inflight == 0 { lastAck = t }
             r.state = DnsStream.S_INFL; r.sent = t; r.tries += 1; inflight += 1
             out.append(mkpkt(s, rxNext, DnsStream.FLAG_DATA | DnsStream.FLAG_ACK, r.data))
@@ -601,6 +605,15 @@ final class DnsStream: AjkStream {
 
     private func failLocked(_ m: String) { if err == nil { err = AjkError(m) }; dead = true; eof = true }
 
+    /// Idle poll interval: a stream that carries no data does not need 20 polls a second. With many idle app connections that
+    /// flooded the resolver, which then rate-limited / dropped answers. Any data (either way) snaps it back to the fast interval.
+    private func pollGap(_ t: Double) -> Double {
+        let idle = t - lastAct
+        if idle < 5.0 { return DnsStream.POLL }
+        if idle < 30.0 { return 0.10 }
+        return 0.20                                  // below HOLD: the server never waits long for a poll to answer
+    }
+
     private func dueLocked() -> [Out] {
         var out = [Out]()
         if dead { return out }
@@ -608,7 +621,7 @@ final class DnsStream: AjkStream {
         for d in due(DnsStream.BURST, t) { out.append(Out(pkt: d, txid: -1)) }
         out.append(contentsOf: outbox); outbox.removeAll(keepingCapacity: true)
         if t - lastDataRx > 2.0 { pipe = DnsStream.PIPE0 }
-        if t - lastPoll >= DnsStream.POLL && pollsOut(t) < 2 { lastPoll = t; out.append(newPoll(t)) }
+        if t - lastPoll >= pollGap(t) && pollsOut(t) < 2 { lastPoll = t; out.append(newPoll(t)) }
         else if !late.isEmpty && t - lastPoll >= 0.02 && pollsOut(t) < 2 { lastPoll = t; out.append(newPoll(t)) }
         if !finSent && closed { finSent = true; out.append(Out(pkt: mkpkt(txNext, rxNext, DnsStream.FLAG_ACK | DnsStream.FLAG_FIN, []), txid: -1)) }
         if t - lastRx > DnsStream.STALE { failLocked("AJKDNS peer is silent") }
@@ -681,6 +694,7 @@ final class DnsStream: AjkStream {
             }
             pending[txNext] = Rec(data)
             txNext += 1
+            lastAct = now()
             mon.lock.unlock()
             mon.notifyAll()
             wake.set()

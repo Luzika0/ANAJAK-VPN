@@ -169,14 +169,18 @@ final class Tunnel {
     private let l = NSLock()
 
     init(chan: AjkChannel) { self.chan = chan; sock = nil }
+    private var v2: V2Conn?
+    init(v2: V2Conn) { chan = nil; sock = nil; self.v2 = v2; statusChecked = true }
     init(sock: TcpConn) { chan = nil; self.sock = sock; statusChecked = true }
 
     func write(_ b: [UInt8]) async throws {
+        if let v = v2 { try await v.write(b); return }
         if let s = sock { try await s.send(b); return }
         try await chan!.send(b)
     }
 
     func shutdownOutput() async throws {
+        if let v = v2 { try await v.finish(); return }
         if let s = sock { s.shutdownOutput(); return }
         try await chan!.sendEof()
     }
@@ -192,6 +196,7 @@ final class Tunnel {
     /// Next downlink chunk, or nil at EOF.
     func read() async throws -> [UInt8]? {
         try await awaitConnected()
+        if let v = v2 { return try await v.read() }
         if let s = sock {
             do { return try await s.readSome(AjkChannel.maxPayload) }
             catch let e as AjkError where e.message == AjkError.eof.message { return nil }
@@ -203,6 +208,7 @@ final class Tunnel {
     func close() {
         l.lock(); let was = closed; closed = true; l.unlock()
         if was { return }
+        if let v = v2 { v.close(); return }
         if let s = sock { s.close(); return }
         chan?.close()
     }
@@ -221,6 +227,9 @@ final class UdpTunnel {
 
     init(chan: AjkChannel) { self.chan = chan; control = nil; udp = nil; header = [] }
 
+    private var v2: V2Conn?
+    init(v2: V2Conn) { chan = nil; control = nil; udp = nil; header = []; self.v2 = v2 }
+
     init(control: TcpConn, udp: SocksUdp, host: String, port: Int) throws {
         chan = nil; self.control = control; self.udp = udp
         let a = try Socks5.address(host)
@@ -231,12 +240,14 @@ final class UdpTunnel {
 
     func send(_ d: [UInt8]) async throws {
         if d.isEmpty || d.count > AjkChannel.maxPayload { return }
+        if let v = v2 { try await v.write(d); return }
         if let u = udp { try await u.send(header + d); return }
         try await chan!.send(d)
     }
 
     /// Next datagram; nil if the server closed the association.
     func recv() async throws -> [UInt8]? {
+        if let v = v2 { return try await v.read() }
         if let u = udp {
             while true {
                 guard let b = try await u.recv() else { return nil }
@@ -258,6 +269,7 @@ final class UdpTunnel {
     func close() {
         l.lock(); let was = closed; closed = true; l.unlock()
         if was { return }
+        if let v = v2 { v.close(); return }
         if let u = udp { u.close(); control?.close(); return }
         chan?.close()
     }

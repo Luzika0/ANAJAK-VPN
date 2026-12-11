@@ -99,6 +99,12 @@ final class WsStream: AjkStream {
         return out
     }
 
+    func readSome() async throws -> [UInt8] {
+        if curOff >= cur.count { try await fill() }
+        let out = Array(cur[curOff...]); curOff = cur.count
+        return out
+    }
+
     func write(_ b: [UInt8]) async throws {
         l.lock(); let cl = closed; l.unlock()
         if cl { throw AjkError("stream closed") }

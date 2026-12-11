@@ -15,6 +15,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var serverName = ""
     private var monitor: NWPathMonitor?
     private var lastIface = ""
+    private var lastNetReset = 0.0
 
     static let lan = [("10.0.0.0", "255.0.0.0"), ("172.16.0.0", "255.240.0.0"), ("192.168.0.0", "255.255.0.0"),
                       ("169.254.0.0", "255.255.0.0"), ("127.0.0.0", "255.0.0.0"), ("224.0.0.0", "224.0.0.0")]
@@ -67,7 +68,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         v6.includedRoutes = [NEIPv6Route.default()]                            // swallow IPv6 so nothing leaks outside the tunnel
         s.ipv6Settings = v6
         // Always set IPv4 resolvers: the carrier's own DNS on mobile data is often IPv6-only and the tunnel cannot carry it.
-        let dnsList = cfg.dns.isEmpty ? ["8.8.8.8", "8.8.4.4"] : cfg.dns
+        let dnsList = cfg.dns.isEmpty ? ["8.8.8.8", "1.1.1.1"] : cfg.dns
         let d = NEDNSSettings(servers: dnsList)
         d.matchDomains = [""]
         s.dnsSettings = d
@@ -78,8 +79,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         st.setDnsCache(cfg.dnsCache)
         stack = st
         running = true
-        c.enablePool(true)                                                     // 2 ready connections: new flows skip TCP/TLS/WS setup
-        st.warmDns(cfg.dns.isEmpty ? ["8.8.8.8", "8.8.4.4"] : cfg.dns)
+        c.enablePool(true)                                                     // ready connections kept fresh: new flows skip TCP/TLS/WS setup
+        st.warmDns(cfg.dns.isEmpty ? ["8.8.8.8", "1.1.1.1"] : cfg.dns)
         readLoop()
         watchNetwork()
     }
@@ -120,11 +121,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             if sig != self.lastIface {
                 let first = self.lastIface.isEmpty
                 self.lastIface = sig
-                if !first && sig != "none" { self.client?.resetPool() }
+                if !first && sig != "none" { self.networkChanged() }
             }
         }
         m.start(queue: DispatchQueue(label: "ajk.tun.path"))
         monitor = m
+    }
+
+    /// One switch fires several path updates and a flapping signal must not keep resetting apps: at most once per 10 s.
+    private func networkChanged() {
+        let t = Date().timeIntervalSince1970
+        if t - lastNetReset < 10 { return }
+        lastNetReset = t
+        client?.resetPool()                      // warm sockets + cached server address of the old network
+        stack?.networkChanged()                  // DNS tunnels rebuilt, stuck app connections reset so apps reconnect at once
     }
 
     private func teardown() {

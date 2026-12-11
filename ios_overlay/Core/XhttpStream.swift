@@ -20,6 +20,7 @@ final class XhttpStream: AjkStream {
     private var upDone = false
     private var downConn: TcpConn?
     private var upConn: TcpConn?
+    private var upUp = false, downUp = false       // both connections open and the downlink request sent (warm-pool readiness)
 
     init(_ p: Profile) {
         self.p = p
@@ -44,6 +45,7 @@ final class XhttpStream: AjkStream {
             if cl { s.close(); return }
             try await s.send(latin1Bytes("GET \(base)/\(sid) HTTP/1.1\r\nHost: \(p.hostHeader)\r\n"
                 + "Accept: */*\r\nUser-Agent: Mozilla/5.0\r\nCache-Control: no-store\r\n\r\n"))
+            mon.lock.lock(); downUp = true; mon.lock.unlock()
             let head = try await s.withDeadline(15) { try await s.readHead() }
             if !Http.statusIs(head, "200") { throw AjkError("xhttp downlink refused (check path/host)") }
             while true {
@@ -87,6 +89,7 @@ final class XhttpStream: AjkStream {
             let s = try await Transport.connect(p)
             mon.lock.lock(); let cl = closed; upConn = s; mon.lock.unlock()
             if cl { s.close(); return }
+            mon.lock.lock(); upUp = true; mon.lock.unlock()
             var seq = 0
             var closing = false
             while !closing {
@@ -106,7 +109,7 @@ final class XhttpStream: AjkStream {
                 req.append(contentsOf: data)
                 try await s.send(req)
                 seq += 1
-                let h = try await s.withDeadline(60) { try await s.readHead() }
+                let h = try await s.withDeadline(20) { try await s.readHead() }      // a dead path used to hang for a full minute
                 if !Http.statusIs(h, "200") { throw AjkError("xhttp uplink refused") }
                 let cl = Http.contentLength(h)
                 if cl > 0 { _ = try await s.readExactly(cl) }
@@ -115,6 +118,24 @@ final class XhttpStream: AjkStream {
             mon.lock.lock(); let c = closed; mon.lock.unlock()
             if !c { fail(error) }
         }
+    }
+
+    /// Open, no error, not closed: usable for a new flow.
+    var isAlive: Bool {
+        mon.lock.lock(); defer { mon.lock.unlock() }
+        return !closed && !eof && err == nil
+    }
+
+    /// Waits until both connections are established (TCP + TLS done), for the pre-warmed pool.
+    func awaitReady(_ sec: Double) async -> Bool {
+        let t0 = now()
+        while now() - t0 < sec {
+            mon.lock.lock(); let ready = upUp && downUp; let alive = !closed && !eof && err == nil; mon.lock.unlock()
+            if !alive { return false }
+            if ready { return true }
+            await sleepSec(0.015)
+        }
+        return false
     }
 
     // ------------------------------------------------------------------ AjkStream

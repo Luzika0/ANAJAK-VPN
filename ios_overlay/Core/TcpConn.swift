@@ -11,6 +11,7 @@ protocol AjkStream: AnyObject {
 struct TLSSpec {
     var sni: String
     var insecure: Bool
+    var alpn: [String] = []          // e.g. ["h2"] for gRPC / XHTTP over HTTP/2
 }
 
 /// Buffered async TCP (optionally TLS) connection on Network.framework.
@@ -26,6 +27,11 @@ final class TcpConn {
 
     static func open(host: String, port: Int, tls: TLSSpec?, timeout: Int = 10) async throws -> TcpConn {
         guard port > 0, port < 65536, let p = NWEndpoint.Port(rawValue: UInt16(port)) else { throw AjkError("bad port") }
+        var h = host
+        if h.hasPrefix("[") && h.hasSuffix("]") { h = String(h.dropFirst().dropLast()) }
+        // resolve ourselves: the carrier DNS on mobile data may answer "no data" (errno 96) for the server name
+        var sniHost = ""
+        if parseIPv4(h) == nil && !h.contains(":"), let ip = await HostResolver.resolve(h) { sniHost = h; h = ip }
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
         tcp.enableKeepalive = true
@@ -33,9 +39,11 @@ final class TcpConn {
         let params: NWParameters
         if let t = tls {
             let o = NWProtocolTLS.Options()
-            if !t.sni.isEmpty && parseIPv4(t.sni) == nil && !t.sni.contains(":") {
-                sec_protocol_options_set_tls_server_name(o.securityProtocolOptions, t.sni)
+            let sni = t.sni.isEmpty ? sniHost : t.sni
+            if !sni.isEmpty && parseIPv4(sni) == nil && !sni.contains(":") {
+                sec_protocol_options_set_tls_server_name(o.securityProtocolOptions, sni)
             }
+            for a in t.alpn { sec_protocol_options_add_tls_application_protocol(o.securityProtocolOptions, a) }
             if t.insecure {
                 sec_protocol_options_set_verify_block(o.securityProtocolOptions, { _, _, done in done(true) }, DispatchQueue(label: "ajk.tls"))
             }
@@ -43,8 +51,6 @@ final class TcpConn {
         } else {
             params = NWParameters(tls: nil, tcp: tcp)
         }
-        var h = host
-        if h.hasPrefix("[") && h.hasSuffix("]") { h = String(h.dropFirst().dropLast()) }
         let c = NWConnection(host: NWEndpoint.Host(h), port: p, using: params)
         let t = TcpConn(c)
         try await t.start(timeout: timeout)
@@ -81,12 +87,20 @@ final class TcpConn {
         }
     }
 
+    /// ALPN protocol the TLS handshake agreed on (nil for plain TCP or when the server offered none).
+    var negotiatedProtocol: String? {
+        guard let m = conn.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata,
+              let p = sec_protocol_metadata_get_negotiated_protocol(m.securityProtocolMetadata) else { return nil }
+        return String(cString: p)
+    }
+
     static func describe(_ e: NWError) -> String {
         switch e {
         case .posix(let c):
             switch c {
             case .ECONNREFUSED: return "Server refused the connection (check address and port)"
             case .ETIMEDOUT: return "Server timed out"
+            case .ENODATA: return "Cannot resolve server address (DNS)"
             case .ENETUNREACH, .EHOSTUNREACH: return "Network unreachable"
             default: return "Network error (\(c.rawValue))"
             }
@@ -241,6 +255,14 @@ enum Transport {
     }
 
     static func connect(_ p: Profile) async throws -> TcpConn { try await dial(p, wsKey: nil).conn }
+
+    /// TLS connection that must negotiate HTTP/2 (ALPN "h2"). Used by gRPC and XHTTP; never goes through the HTTP proxy.
+    static func connectH2(_ p: Profile) async throws -> TcpConn {
+        let c = try await TcpConn.open(host: p.address, port: p.port, tls: TLSSpec(sni: p.serverName, insecure: p.insecure, alpn: ["h2"]))
+        let alpn = c.negotiatedProtocol
+        if alpn != "h2" { c.close(); throw AjkError("server did not negotiate h2 (ALPN=\(alpn ?? "none")): gRPC / XHTTP need HTTP/2") }
+        return c
+    }
 
     static func dial(_ p: Profile, wsKey: String?) async throws -> Link {
         if !p.hasProxy {

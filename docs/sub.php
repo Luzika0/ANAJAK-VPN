@@ -1,11 +1,13 @@
 <?php
-// sub.php - your own subscription script for ANAJAK VPN (no panel needed).
+// sub.php - your own subscription script for AJK VPN (no panel needed).
 // Put it on any PHP host. In the app:  https://yourdomain.com/sub.php?token=USER1&hwid={hwid}
 declare(strict_types=1);
 header('Content-Type: text/plain; charset=utf-8');
 
 $TITLE = 'My Provider';                      // folder name in the app (Profile-Title)
 $DATA  = __DIR__ . '/sub_data';              // writable folder for device lists (block it from the web)
+$URLKEY   = 'change-this-long-random-secret';   // secret for ?e= URLs (never put it in the app or a web page)
+$ENC_ONLY = false;                           // true = refuse the plain ?token= URL, only ?e= works
 
 // token => expiry (unix seconds, 0 = none), max devices, lock (true = encrypt links to the device, ajk://L2.…), links (plain ajk://)
 $USERS = [
@@ -23,6 +25,21 @@ $USERS = [
 function out(int $code, string $msg): void { http_response_code($code); echo $msg; exit; }
 function b64u(string $b): string { return rtrim(strtr(base64_encode($b), '+/', '-_'), '='); }
 function b64u_d(string $s): string { return (string)base64_decode(strtr($s, '-_', '+/')); }
+
+// Encrypted subscription URL: ?e=<b64url( nonce[12] | AES-256-GCM ciphertext | tag[16] )>, key = SHA-256($URLKEY), AAD "AJK-URL".
+function url_seal(array $d, string $secret): string {
+    $nonce = random_bytes(12);
+    $tag   = '';
+    $ct    = openssl_encrypt(json_encode($d), 'aes-256-gcm', hash('sha256', $secret, true), OPENSSL_RAW_DATA, $nonce, $tag, 'AJK-URL', 16);
+    return b64u($nonce . $ct . $tag);
+}
+function url_open(string $e, string $secret): ?array {
+    $raw = b64u_d($e);
+    if (strlen($raw) < 12 + 16 + 2) return null;
+    $pt = openssl_decrypt(substr($raw, 12, -16), 'aes-256-gcm', hash('sha256', $secret, true), OPENSSL_RAW_DATA, substr($raw, 0, 12), substr($raw, -16), 'AJK-URL');
+    $d  = $pt === false ? null : json_decode($pt, true);
+    return is_array($d) ? $d : null;
+}
 
 // Lock one link to a device: ajk://L2.<b64url( ephemeral pubkey DER[91] | nonce[12] | AES-256-GCM ciphertext+tag )>
 // ECDH(P-256) with the device public key from the app (x-pubkey) -> HKDF-SHA256(info "AJK-L2") -> AES-256-GCM (AAD "AJK-L2").
@@ -45,7 +62,15 @@ function ajk_lock(string $link, string $pubB64u): ?string {
     return 'ajk://L2.' . b64u($ephDer . $nonce . $ct . $tag);
 }
 
-$token = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_GET['token'] ?? ''));
+// ?e=<encrypted> (see url_seal) or the plain ?token=USER1
+$token = '';
+if (isset($_GET['e'])) {
+    $d = url_open((string)$_GET['e'], $URLKEY);
+    if ($d === null || (!empty($d['x']) && time() >= (int)$d['x'])) out(404, 'Invalid subscription');
+    $token = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($d['t'] ?? ''));
+} elseif (!$ENC_ONLY) {
+    $token = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_GET['token'] ?? ''));
+}
 $user  = $USERS[$token] ?? null;
 if ($user === null) out(404, 'Invalid subscription');
 
